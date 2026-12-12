@@ -1,0 +1,2 @@
+c_sources = ["native/kboot_sqlite.c"];
+c_libs = ["sqlite3"];
