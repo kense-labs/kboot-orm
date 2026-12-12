@@ -49,6 +49,9 @@ extern fn sqlite_reset(stmt: u64) -> i32 = "kboot_sqlite_reset";
 extern fn sqlite_finalize(stmt: u64) = "kboot_sqlite_finalize";
 extern fn sqlite_changes(db: u64) -> i64 = "kboot_sqlite_changes";
 extern fn sqlite_errmsg(db: u64, out: u8[>..]&) -> i32 = "kboot_sqlite_errmsg";
+extern fn sqlite_row_json(stmt: u64, out: u8[>..]&) = "kboot_sqlite_row_json";
+extern fn sqlite_cache_hits(db: u64) -> i64 = "kboot_sqlite_cache_hits";
+extern fn sqlite_cache_misses(db: u64) -> i64 = "kboot_sqlite_cache_misses";
 
 // ---------------------------------------------------------------------------
 // High-Level Database Handle & Transactions
@@ -103,29 +106,43 @@ fn stmt_text(stmt: u64, col: i32, out: u8[>..]&) {
     let _ = sqlite_col_text(stmt, col, out);
 }
 
-// Serialize current SQLite result row as a JSON object using actual column names & types!
+// Serialize current SQLite result row as a JSON object via single-call native FFI.
 fn row_to_json(stmt: u64, out: u8[>..]&) {
-    let ncols = sqlite_col_count(stmt);
-    out.push('{');
-    for c in ncols {
-        if c > 0 { out.push(','); }
-        var cname: u8[>..] = [];
-        let _ = sqlite_col_name(stmt, c, cname);
-        json::format_key(out, cname[..]);
-        let ct = sqlite_col_type(stmt, c);
-        if ct == SQLITE_TYPE_NULL {
-            out.append("null");
-        } else if ct == SQLITE_TYPE_INT {
-            json::format_int(out, sqlite_col_int(stmt, c));
-        } else if ct == SQLITE_TYPE_FLOAT {
-            json::format_number(out, sqlite_col_real(stmt, c));
-        } else {
-            var val: u8[>..] = [];
-            let _ = sqlite_col_text(stmt, c, val);
-            json::format_string(out, val[..]);
-        }
+    sqlite_row_json(stmt, out);
+}
+
+fn db_cache_hits(db: const Db&) -> i64 {
+    return sqlite_cache_hits(db.handle);
+}
+
+fn db_cache_misses(db: const Db&) -> i64 {
+    return sqlite_cache_misses(db.handle);
+}
+
+// Optimistic Concurrency Control CAS update for DDD Aggregate tables having (id, version).
+// Atomically advances version from `meta.loaded_version` -> `meta.version` ONLY if unchanged.
+fn db_cas_version(db: const Db&, table: const u8[:], meta: kboot_ddd::AggregateMeta&) -> kboot_ddd::DomainError {
+    if meta.version <= meta.loaded_version {
+        return kboot_ddd::err_invariant("version_not_incremented", "aggregate version must be touched before CAS persist");
     }
-    out.push('}');
+    var sql: u8[>..] = [];
+    format(sql, "UPDATE ", table, " SET version = ?, updated_at_ms = ? WHERE id = ? AND version = ?");
+    let stmt, err = db_prepare(db, sql[..]);
+    if kboot_ddd::is_err(err) { return err; }
+    let _ = sqlite_bind_int(stmt, 1, meta.version);
+    let _ = sqlite_bind_int(stmt, 2, meta.updated_at_ms);
+    let _ = sqlite_bind_text(stmt, 3, meta.id[..]);
+    let _ = sqlite_bind_int(stmt, 4, meta.loaded_version);
+    let rc = sqlite_step(stmt);
+    sqlite_finalize(stmt);
+    if rc != SQLITE_DONE {
+        return kboot_ddd::err_infra("cas_update_failed", "optimistic lock CAS statement failed");
+    }
+    if sqlite_changes(db.handle) == 0 {
+        return kboot_ddd::err_concurrency("aggregate was modified concurrently (CAS version mismatch)");
+    }
+    kboot_ddd::aggregate_mark_persisted(meta);
+    return kboot_ddd::ok_err();
 }
 
 // Execute a SELECT statement and serialize all rows as a JSON array.
@@ -287,9 +304,12 @@ fn init_framework_tables(db: const Db&) -> kboot_ddd::DomainError {
             payload_json TEXT NOT NULL,
             status TEXT NOT NULL DEFAULT 'pending',
             attempts INTEGER NOT NULL DEFAULT 0,
+            lease_epoch INTEGER NOT NULL DEFAULT 0,
+            lease_expires_at_ms INTEGER NOT NULL DEFAULT 0,
+            available_at_ms INTEGER NOT NULL DEFAULT 0,
             created_at_ms INTEGER NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS idx_kboot_outbox_status ON _kboot_outbox(status, created_at_ms);
+        CREATE INDEX IF NOT EXISTS idx_kboot_outbox_status ON _kboot_outbox(status, available_at_ms, created_at_ms);
         """);
     return e1;
 }
@@ -339,8 +359,8 @@ fn flush_uow_outbox(db: const Db&, uow: const kboot_ddd::UnitOfWork&) -> i64, kb
     if uow.outbox_records.len == 0 { return 0, kboot_ddd::ok_err(); }
     let stmt, err = db_prepare(db, """
         INSERT INTO _kboot_outbox
-            (event_id, event_type, aggregate_type, aggregate_id, aggregate_version, correlation_id, payload_json, status, attempts, created_at_ms)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?)
+            (event_id, event_type, aggregate_type, aggregate_id, aggregate_version, correlation_id, payload_json, status, attempts, lease_epoch, lease_expires_at_ms, available_at_ms, created_at_ms)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, 0, 0, 0, ?)
         """);
     if kboot_ddd::is_err(err) { return 0, err; }
     defer sqlite_finalize(stmt);
@@ -364,6 +384,161 @@ fn flush_uow_outbox(db: const Db&, uow: const kboot_ddd::UnitOfWork&) -> i64, kb
         written += 1;
     }
     return written, kboot_ddd::ok_err();
+}
+
+// ---------------------------------------------------------------------------
+// Transactional Outbox Relay (Lease-Fenced Claim, Publish, Fail, & Reclaim)
+// ---------------------------------------------------------------------------
+
+struct ClaimedOutboxEvent {
+    event_id: u8[..63] = "",
+    event_type: u8[..127] = "",
+    aggregate_type: u8[..63] = "",
+    aggregate_id: u8[..63] = "",
+    aggregate_version: i64 = 0,
+    correlation_id: u8[..63] = "",
+    attempts: i64 = 0,
+    lease_epoch: i64 = 0,
+}
+
+// Reclaim outbox rows whose relay worker crashed before completing its lease.
+fn outbox_reclaim_expired(db: const Db&, now_ms: i64) -> i64, kboot_ddd::DomainError {
+    let stmt, err = db_prepare(db, """
+        UPDATE _kboot_outbox
+        SET status = 'pending', lease_expires_at_ms = 0
+        WHERE status = 'publishing' AND lease_expires_at_ms > 0 AND lease_expires_at_ms <= ?
+        """);
+    if kboot_ddd::is_err(err) { return 0, err; }
+    let _ = sqlite_bind_int(stmt, 1, now_ms);
+    let rc = sqlite_step(stmt);
+    sqlite_finalize(stmt);
+    if rc != SQLITE_DONE {
+        return 0, kboot_ddd::err_infra("outbox_reclaim_failed", "failed reclaiming expired outbox leases");
+    }
+    return sqlite_changes(db.handle), kboot_ddd::ok_err();
+}
+
+// Atomically claim the next due pending outbox event with a monotonic lease_epoch fence.
+fn outbox_claim_next(db: const Db&, now_ms: i64, lease_ms: i64,
+                     out_ev: ClaimedOutboxEvent&, payload_out: u8[>..]&) -> bool, kboot_ddd::DomainError {
+    let eb = db_begin(db);
+    if kboot_ddd::is_err(eb) { return false, eb; }
+
+    let sel, es = db_prepare(db, """
+        SELECT event_id, event_type, aggregate_type, aggregate_id, aggregate_version,
+               correlation_id, payload_json, attempts, lease_epoch
+        FROM _kboot_outbox
+        WHERE status = 'pending' AND available_at_ms <= ?
+        ORDER BY created_at_ms ASC, event_id ASC
+        LIMIT 1
+        """);
+    if kboot_ddd::is_err(es) {
+        let _ = db_rollback(db);
+        return false, es;
+    }
+    let _ = sqlite_bind_int(sel, 1, now_ms);
+    if sqlite_step(sel) != SQLITE_ROW {
+        sqlite_finalize(sel);
+        let _ = db_rollback(db);
+        return false, kboot_ddd::ok_err();
+    }
+
+    var eid: u8[>..] = []; stmt_text(sel, 0, eid);
+    var etype: u8[>..] = []; stmt_text(sel, 1, etype);
+    var atype: u8[>..] = []; stmt_text(sel, 2, atype);
+    var aid: u8[>..] = []; stmt_text(sel, 3, aid);
+    let aver = sqlite_col_int(sel, 4);
+    var cid: u8[>..] = []; stmt_text(sel, 5, cid);
+    payload_out.clear(); stmt_text(sel, 6, payload_out);
+    let next_attempts = sqlite_col_int(sel, 7) + 1;
+    let cur_epoch = sqlite_col_int(sel, 8);
+    let next_epoch = cur_epoch + 1;
+    sqlite_finalize(sel);
+
+    let upd, eu = db_prepare(db, """
+        UPDATE _kboot_outbox
+        SET status = 'publishing', attempts = ?, lease_epoch = ?, lease_expires_at_ms = ?
+        WHERE event_id = ? AND status = 'pending' AND lease_epoch = ?
+        """);
+    if kboot_ddd::is_err(eu) {
+        let _ = db_rollback(db);
+        return false, eu;
+    }
+    let _ = sqlite_bind_int(upd, 1, next_attempts);
+    let _ = sqlite_bind_int(upd, 2, next_epoch);
+    let _ = sqlite_bind_int(upd, 3, now_ms + lease_ms);
+    let _ = sqlite_bind_text(upd, 4, eid[..]);
+    let _ = sqlite_bind_int(upd, 5, cur_epoch);
+    let _ = sqlite_step(upd);
+    sqlite_finalize(upd);
+
+    let changed = sqlite_changes(db.handle);
+    let ec = db_commit(db);
+    if kboot_ddd::is_err(ec) || changed == 0 {
+        return false, ec;
+    }
+
+    out_ev = ClaimedOutboxEvent {
+        event_id: kboot_ddd::clip(eid[..], 63),
+        event_type: kboot_ddd::clip(etype[..], 127),
+        aggregate_type: kboot_ddd::clip(atype[..], 63),
+        aggregate_id: kboot_ddd::clip(aid[..], 63),
+        aggregate_version: aver,
+        correlation_id: kboot_ddd::clip(cid[..], 63),
+        attempts: next_attempts,
+        lease_epoch: next_epoch,
+    };
+    return true, kboot_ddd::ok_err();
+}
+
+// Mark an outbox event published ONLY if caller still owns its fenced lease_epoch.
+fn outbox_mark_published(db: const Db&, ev: ClaimedOutboxEvent) -> bool, kboot_ddd::DomainError {
+    let stmt, err = db_prepare(db, """
+        UPDATE _kboot_outbox
+        SET status = 'published', lease_expires_at_ms = 0
+        WHERE event_id = ? AND status = 'publishing' AND lease_epoch = ?
+        """);
+    if kboot_ddd::is_err(err) { return false, err; }
+    let _ = sqlite_bind_text(stmt, 1, ev.event_id[..]);
+    let _ = sqlite_bind_int(stmt, 2, ev.lease_epoch);
+    let rc = sqlite_step(stmt);
+    sqlite_finalize(stmt);
+    if rc != SQLITE_DONE {
+        return false, kboot_ddd::err_infra("outbox_publish_failed", "failed marking outbox event published");
+    }
+    return sqlite_changes(db.handle) > 0, kboot_ddd::ok_err();
+}
+
+// Fail an outbox publish attempt (fenced by lease_epoch): retries with backoff or dead-letters.
+fn outbox_mark_failed(db: const Db&, ev: ClaimedOutboxEvent, max_attempts: i64,
+                      now_ms: i64, backoff_ms: i64) -> bool, kboot_ddd::DomainError {
+    let dead = ev.attempts >= max_attempts;
+    let next_status = if dead { "dead_letter" } else { "pending" };
+    let next_avail = if dead { 0 } else { now_ms + backoff_ms };
+    let stmt, err = db_prepare(db, """
+        UPDATE _kboot_outbox
+        SET status = ?, lease_expires_at_ms = 0, available_at_ms = ?
+        WHERE event_id = ? AND status = 'publishing' AND lease_epoch = ?
+        """);
+    if kboot_ddd::is_err(err) { return false, err; }
+    let _ = sqlite_bind_text(stmt, 1, next_status);
+    let _ = sqlite_bind_int(stmt, 2, next_avail);
+    let _ = sqlite_bind_text(stmt, 3, ev.event_id[..]);
+    let _ = sqlite_bind_int(stmt, 4, ev.lease_epoch);
+    let rc = sqlite_step(stmt);
+    sqlite_finalize(stmt);
+    if rc != SQLITE_DONE {
+        return false, kboot_ddd::err_infra("outbox_fail_failed", "failed updating failed outbox event");
+    }
+    return sqlite_changes(db.handle) > 0, kboot_ddd::ok_err();
+}
+
+fn outbox_count_status(db: const Db&, status: const u8[:]) -> i64 {
+    let stmt, err = db_prepare(db, "SELECT COUNT(*) FROM _kboot_outbox WHERE status = ?");
+    if kboot_ddd::is_err(err) { return 0; }
+    defer sqlite_finalize(stmt);
+    let _ = sqlite_bind_text(stmt, 1, status);
+    return if sqlite_step(stmt) == SQLITE_ROW { sqlite_col_int(stmt, 0) } else { 0 };
 }
 
 // ---------------------------------------------------------------------------

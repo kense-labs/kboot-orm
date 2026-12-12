@@ -1,0 +1,120 @@
+/* ASan + UBSan C FFI safety harness for kboot_orm/native/kboot_sqlite.c.
+ * Tests statement cache hit/miss/LRU eviction (100 > 64 slots), concurrent active
+ * statements on identical SQL, DDL idle-cache invalidation, JSON row escaping,
+ * and null/zero-length/error edge cases with zero leaks and zero UB.
+ */
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* Minimal k_rref / k_bld_append mock matching klang.h ABI */
+typedef struct {
+    char *data;
+    size_t len;
+    size_t cap;
+} TestBuf;
+
+typedef TestBuf *k_rref;
+
+void k_bld_append(k_rref out, const void *ptr, int64_t len) {
+    if (!out || !ptr || len <= 0) return;
+    size_t n = (size_t)len;
+    if (out->len + n + 1 > out->cap) {
+        size_t ncap = out->cap ? out->cap * 2 : 128;
+        while (ncap < out->len + n + 1) ncap *= 2;
+        out->data = (char *)realloc(out->data, ncap);
+        assert(out->data != NULL);
+        out->cap = ncap;
+    }
+    memcpy(out->data + out->len, ptr, n);
+    out->len += n;
+    out->data[out->len] = '\0';
+}
+
+#define klang_h_mocked
+#include "../native/kboot_sqlite.c"
+
+static k_sl_u8 sl(const char *s) {
+    k_sl_u8 r = { (const uint8_t *)s, s ? (int64_t)strlen(s) : 0 };
+    return r;
+}
+
+int main(void) {
+    TestBuf err = {0};
+    uint64_t db = kboot_sqlite_open(sl(":memory:"), &err);
+    assert(db != 0 && err.len == 0);
+
+    /* 1. DDL + stack/heap SQL exec */
+    assert(kboot_sqlite_exec(db, sl("CREATE TABLE t (id INTEGER PRIMARY KEY, txt TEXT, score REAL, empty TEXT);"), &err) == 0);
+    assert(kboot_sqlite_exec(db, sl("INSERT INTO t VALUES (1, 'a\"b\\c\nd\te\x01', 3.5, NULL);"), &err) == 0);
+
+    /* 2. Statement cache hit + concurrent active statement on identical SQL */
+    k_sl_u8 q = sl("SELECT id, txt, score, empty FROM t WHERE id = ?");
+    uint64_t s1 = kboot_sqlite_prepare(db, q, &err);
+    assert(s1 != 0);
+    assert(kboot_sqlite_cache_misses(db) == 1);
+    assert(kboot_sqlite_cache_hits(db) == 0);
+
+    /* Second simultaneous prepare while s1 is in_use must NOT alias s1 */
+    uint64_t s2 = kboot_sqlite_prepare(db, q, &err);
+    assert(s2 != 0 && s2 != s1);
+    kboot_sqlite_finalize(s1);
+    kboot_sqlite_finalize(s2);
+
+    /* Third prepare hits idle cached statement */
+    uint64_t s3 = kboot_sqlite_prepare(db, q, &err);
+    assert(s3 != 0);
+    assert(kboot_sqlite_cache_hits(db) >= 1);
+    assert(kboot_sqlite_bind_int(s3, 1, 1) == SQLITE_OK);
+    assert(kboot_sqlite_step(s3) == SQLITE_ROW);
+
+    /* 3. Native JSON row serialization with quotes, backslash, newline, tab, control char & NULL */
+    TestBuf row = {0};
+    kboot_sqlite_row_json(s3, &row);
+    assert(row.data != NULL);
+    assert(strstr(row.data, "\"id\":1") != NULL);
+    assert(strstr(row.data, "\"txt\":\"a\\\"b\\\\c\\nd\\te\\u0001\"") != NULL);
+    assert(strstr(row.data, "\"score\":3.5") != NULL);
+    assert(strstr(row.data, "\"empty\":null") != NULL);
+    kboot_sqlite_finalize(s3);
+
+    /* 4. Force LRU eviction across > 64 distinct queries (100 distinct queries) */
+    for (int i = 0; i < 100; i++) {
+        char sqlbuf[128];
+        snprintf(sqlbuf, sizeof(sqlbuf), "SELECT %d AS v", i);
+        uint64_t st = kboot_sqlite_prepare(db, sl(sqlbuf), &err);
+        assert(st != 0);
+        assert(kboot_sqlite_step(st) == SQLITE_ROW);
+        assert(kboot_sqlite_col_int(st, 0) == i);
+        kboot_sqlite_finalize(st);
+    }
+
+    /* 5. Re-query recent slot -> cache hit! */
+    int64_t hits_before = kboot_sqlite_cache_hits(db);
+    uint64_t sh = kboot_sqlite_prepare(db, sl("SELECT 99 AS v"), &err);
+    assert(sh != 0 && kboot_sqlite_cache_hits(db) == hits_before + 1);
+    kboot_sqlite_finalize(sh);
+
+    /* 6. DDL invalidates idle cache cleanly */
+    assert(kboot_sqlite_exec(db, sl("CREATE TABLE t2 (k TEXT);"), &err) == 0);
+    int64_t misses_before = kboot_sqlite_cache_misses(db);
+    uint64_t sh2 = kboot_sqlite_prepare(db, sl("SELECT 99 AS v"), &err);
+    assert(sh2 != 0 && kboot_sqlite_cache_misses(db) == misses_before + 1);
+    kboot_sqlite_finalize(sh2);
+
+    /* 7. Null/zero/invalid edge cases */
+    k_sl_u8 null_sl = { NULL, 0 };
+    assert(kboot_sqlite_prepare(0, q, &err) == 0);
+    assert(kboot_sqlite_prepare(db, sl("SELECT * FROM nonexistent_tbl"), &err) == 0);
+    assert(err.len > 0);
+    assert(kboot_sqlite_bind_text(0, 1, null_sl) == -1);
+    kboot_sqlite_finalize(0);
+
+    kboot_sqlite_close(db);
+    free(err.data);
+    free(row.data);
+    printf("kboot_sqlite.c ASan+UBSan C FFI safety suite passed!\n");
+    return 0;
+}
