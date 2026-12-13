@@ -199,6 +199,9 @@ struct WhereClause {
     column: u8[..63] = "",
     op: u8[..15] = "=",
     param_idx: i64 = 0,
+    param_count: i64 = 1,
+    is_int: bool = false,
+    int_val: i64 = 0,
 }
 
 root struct QueryBuilder {
@@ -240,6 +243,49 @@ fn qb_where(qb: QueryBuilder&, col: const u8[:], op: const u8[:], val: const u8[
         column: kboot_ddd::clip(col, 63),
         op: kboot_ddd::clip(op, 15),
         param_idx: idx,
+        param_count: 1,
+        is_int: false,
+        int_val: 0,
+    });
+}
+
+fn qb_where_int(qb: QueryBuilder&, col: const u8[:], op: const u8[:], val: i64) {
+    qb.wheres.push(WhereClause {
+        column: kboot_ddd::clip(col, 63),
+        op: kboot_ddd::clip(op, 15),
+        param_idx: -1,
+        param_count: 1,
+        is_int: true,
+        int_val: val,
+    });
+}
+
+// Parameterized `col IN (?, ?, ...)` clause from comma-separated values.
+fn qb_where_in(qb: QueryBuilder&, col: const u8[:], csv_vals: const u8[:]) {
+    let start_idx = qb.binds_off.len;
+    var count: i64 = 0;
+    var pos: i64 = 0;
+    while pos <= csv_vals.len {
+        let comma = find(csv_vals[pos..], ",");
+        let end = if comma < 0 { csv_vals.len } else { pos + comma };
+        let item = trim(csv_vals[pos..end]);
+        if item.len > 0 {
+            qb.binds_off.push(qb.binds_arena.len);
+            qb.binds_len.push(item.len);
+            qb.binds_arena.append(item);
+            count += 1;
+        }
+        if comma < 0 { break; }
+        pos = end + 1;
+    }
+    if count == 0 { return; }
+    qb.wheres.push(WhereClause {
+        column: kboot_ddd::clip(col, 63),
+        op: "IN",
+        param_idx: start_idx,
+        param_count: count,
+        is_int: false,
+        int_val: 0,
     });
 }
 
@@ -251,16 +297,47 @@ fn qb_order_by(qb: QueryBuilder&, col: const u8[:], desc: bool) {
 fn qb_limit(qb: QueryBuilder&, n: i64) { qb.limit_val = n; }
 fn qb_offset(qb: QueryBuilder&, n: i64) { qb.offset_val = n; }
 
-fn qb_build_select(qb: const QueryBuilder&, sql_out: u8[>..]&) {
-    format(sql_out, "SELECT ", qb.columns[..], " FROM ", qb.table[..]);
-    if qb.wheres.len > 0 {
-        sql_out.append(" WHERE ");
-        for i in qb.wheres.len {
-            if i > 0 { sql_out.append(" AND "); }
-            let w = qb.wheres[i];
+fn qb_append_where_sql(qb: const QueryBuilder&, sql_out: u8[>..]&) {
+    if qb.wheres.len == 0 { return; }
+    sql_out.append(" WHERE ");
+    for i in qb.wheres.len {
+        if i > 0 { sql_out.append(" AND "); }
+        let w = qb.wheres[i];
+        if w.op[..] == "IN" {
+            format(sql_out, w.column[..], " IN (");
+            for j in w.param_count {
+                if j > 0 { sql_out.append(", "); }
+                sql_out.push('?');
+            }
+            sql_out.push(')');
+        } else {
             format(sql_out, w.column[..], " ", w.op[..], " ?");
         }
     }
+}
+
+fn qb_bind_all(stmt: u64, qb: const QueryBuilder&) {
+    var bind_pos: i32 = 1;
+    for i in qb.wheres.len {
+        let w = qb.wheres[i];
+        if w.is_int {
+            let _ = sqlite_bind_int(stmt, bind_pos, w.int_val);
+            bind_pos += 1;
+        } else {
+            for j in w.param_count {
+                let bi = w.param_idx + j;
+                let off = qb.binds_off[bi];
+                let ln = qb.binds_len[bi];
+                let _ = sqlite_bind_text(stmt, bind_pos, qb.binds_arena[off..off + ln]);
+                bind_pos += 1;
+            }
+        }
+    }
+}
+
+fn qb_build_select(qb: const QueryBuilder&, sql_out: u8[>..]&) {
+    format(sql_out, "SELECT ", qb.columns[..], " FROM ", qb.table[..]);
+    qb_append_where_sql(qb, sql_out);
     if qb.order_col.len > 0 {
         format(sql_out, " ORDER BY ", qb.order_col[..], if qb.order_desc { " DESC" } else { " ASC" });
     }
@@ -274,12 +351,73 @@ fn qb_exec_json(db: const Db&, qb: const QueryBuilder&, json_out: u8[>..]&) -> i
     let stmt, err = db_prepare(db, sql[..]);
     if kboot_ddd::is_err(err) { return 0, err; }
     defer sqlite_finalize(stmt);
-    for i in qb.binds_off.len {
-        let off = qb.binds_off[i];
-        let ln = qb.binds_len[i];
-        let _ = sqlite_bind_text(stmt, (i + 1) as! i32, qb.binds_arena[off..off + ln]);
-    }
+    qb_bind_all(stmt, qb);
     let count = query_json_array(stmt, json_out);
+    return count, kboot_ddd::ok_err();
+}
+
+fn qb_count(db: const Db&, qb: const QueryBuilder&) -> i64, kboot_ddd::DomainError {
+    var sql: u8[>..] = [];
+    format(sql, "SELECT COUNT(*) FROM ", qb.table[..]);
+    qb_append_where_sql(qb, sql);
+    let stmt, err = db_prepare(db, sql[..]);
+    if kboot_ddd::is_err(err) { return 0, err; }
+    defer sqlite_finalize(stmt);
+    qb_bind_all(stmt, qb);
+    if sqlite_step(stmt) == SQLITE_ROW {
+        return sqlite_col_int(stmt, 0), kboot_ddd::ok_err();
+    }
+    return 0, kboot_ddd::ok_err();
+}
+
+fn qb_first_json(db: const Db&, qb: const QueryBuilder&, json_out: u8[>..]&) -> bool, kboot_ddd::DomainError {
+    var sql: u8[>..] = [];
+    format(sql, "SELECT ", qb.columns[..], " FROM ", qb.table[..]);
+    qb_append_where_sql(qb, sql);
+    if qb.order_col.len > 0 {
+        format(sql, " ORDER BY ", qb.order_col[..], if qb.order_desc { " DESC" } else { " ASC" });
+    }
+    sql.append(" LIMIT 1");
+    let stmt, err = db_prepare(db, sql[..]);
+    if kboot_ddd::is_err(err) { return false, err; }
+    defer sqlite_finalize(stmt);
+    qb_bind_all(stmt, qb);
+    if sqlite_step(stmt) == SQLITE_ROW {
+        row_to_json(stmt, json_out);
+        return true, kboot_ddd::ok_err();
+    }
+    return false, kboot_ddd::ok_err();
+}
+
+fn qb_delete(db: const Db&, qb: const QueryBuilder&) -> i64, kboot_ddd::DomainError {
+    var sql: u8[>..] = [];
+    format(sql, "DELETE FROM ", qb.table[..]);
+    qb_append_where_sql(qb, sql);
+    let stmt, err = db_prepare(db, sql[..]);
+    if kboot_ddd::is_err(err) { return 0, err; }
+    defer sqlite_finalize(stmt);
+    qb_bind_all(stmt, qb);
+    if sqlite_step(stmt) != SQLITE_DONE {
+        return 0, kboot_ddd::err_infra("qb_delete_failed", "delete query failed");
+    }
+    return sqlite_changes(db.handle), kboot_ddd::ok_err();
+}
+
+// Laravel-style paginator: emits `{"data":[...],"meta":{"total":T,"page":P,"per_page":K,"last_page":L}}`.
+fn qb_paginate_json(db: const Db&, qb: QueryBuilder&, page: i64, per_page: i64,
+                    json_out: u8[>..]&) -> i64, kboot_ddd::DomainError {
+    let p = if page < 1 { 1 } else { page };
+    let pp = clamp(per_page, 1, 500);
+    let total, ec = qb_count(db, qb);
+    if kboot_ddd::is_err(ec) { return 0, ec; }
+    let last_page = if total <= 0 { 1 } else { (total + pp - 1) / pp };
+    qb.limit_val = pp;
+    qb.offset_val = (p - 1) * pp;
+
+    json_out.append("{\"data\":");
+    let count, eq = qb_exec_json(db, qb, json_out);
+    if kboot_ddd::is_err(eq) { return 0, eq; }
+    format(json_out, ",\"meta\":{\"total\":", total, ",\"page\":", p, ",\"per_page\":", pp, ",\"last_page\":", last_page, "}}");
     return count, kboot_ddd::ok_err();
 }
 
@@ -352,6 +490,41 @@ fn run_migration(db: const Db&, version: const u8[:], name: const u8[:], sql: co
     let ec = db_commit(db);
     if kboot_ddd::is_err(ec) { return false, ec; }
     return true, kboot_ddd::ok_err();
+}
+
+// Roll back an applied versioned migration atomically using `down_sql`. Returns true if rolled back.
+fn rollback_migration(db: const Db&, version: const u8[:], down_sql: const u8[:]) -> bool, kboot_ddd::DomainError {
+    if !migration_applied(db, version) { return false, kboot_ddd::ok_err(); }
+    let eb = db_begin(db);
+    if kboot_ddd::is_err(eb) { return false, eb; }
+    if down_sql.len > 0 {
+        let ex = db_exec(db, down_sql);
+        if kboot_ddd::is_err(ex) {
+            let _ = db_rollback(db);
+            return false, ex;
+        }
+    }
+    let stmt, ep = db_prepare(db, "DELETE FROM _kboot_migrations WHERE version = ?");
+    if kboot_ddd::is_err(ep) {
+        let _ = db_rollback(db);
+        return false, ep;
+    }
+    let _ = sqlite_bind_text(stmt, 1, version);
+    let rc = sqlite_step(stmt);
+    sqlite_finalize(stmt);
+    if rc != SQLITE_DONE {
+        let _ = db_rollback(db);
+        return false, kboot_ddd::err_infra("migration_rollback_failed", "failed removing migration record");
+    }
+    let ec = db_commit(db);
+    return !kboot_ddd::is_err(ec), ec;
+}
+
+fn list_migrations_json(db: const Db&, out: u8[>..]&) -> i64, kboot_ddd::DomainError {
+    let stmt, err = db_prepare(db, "SELECT version, name, applied_at_ms FROM _kboot_migrations ORDER BY version ASC");
+    if kboot_ddd::is_err(err) { return 0, err; }
+    defer sqlite_finalize(stmt);
+    return query_json_array(stmt, out), kboot_ddd::ok_err();
 }
 
 // Persist all domain events staged in a DDD UnitOfWork into _kboot_outbox inside the current transaction.
@@ -627,4 +800,77 @@ fn pg_connect(host: const u8[:], port: i32, user: const u8[:], password: const u
         if st < 0 { net::close(sock); return -1; }
     }
     return -1;
+}
+
+// Execute a PostgreSQL v3 Simple Query over an authenticated socket and collect DataRow frames into JSON.
+fn pg_exec_simple(sock: i64, sql: const u8[:], rows_json_out: u8[>..]&) -> i64 {
+    if sock <= 0 { return -1; }
+    var msg: u8[>..] = [];
+    pg_build_query(sql, msg);
+    if !net::write_all(sock, msg[..]) { return -1; }
+
+    var buf: u8[>..] = [];
+    loop {
+        let n = net::read(sock, buf, 16384);
+        if n <= 0 { return -1; }
+        let st = pg_check_ready(buf[..]);
+        if st < 0 { return -1; }
+        if st == 1 { break; }
+    }
+
+    // Parse RowDescription ('T') column names and DataRow ('D') column values into JSON array
+    var col_names: u8[..63][>..<] = [];
+    var row_count: i64 = 0;
+    rows_json_out.push('[');
+    var pos: i64 = 0;
+    while pos + 5 <= buf.len {
+        let tag = buf[pos];
+        let flen = pg_read_be32(buf, pos + 1);
+        if flen < 4 || pos + 1 + flen > buf.len { break; }
+        let body = buf[pos + 5..pos + 1 + flen];
+        if tag == 'T' && body.len >= 2 {
+            col_names.clear();
+            let ncols = ((body[0] as i64) << 8) | body[1];
+            var p: i64 = 2;
+            for _ in ncols {
+                let nul = find(body[p..], "\0");
+                if nul < 0 { break; }
+                col_names.push(kboot_ddd::clip(body[p..p + nul], 63));
+                p += nul + 1 + 18; // skip 18 bytes of OID/type metadata
+                if p > body.len { break; }
+            }
+        } else if tag == 'D' && body.len >= 2 {
+            if row_count > 0 { rows_json_out.push(','); }
+            rows_json_out.push('{');
+            let ncols = ((body[0] as i64) << 8) | body[1];
+            var p: i64 = 2;
+            for c in ncols {
+                if c > 0 { rows_json_out.push(','); }
+                if c < col_names.len {
+                    json::format_key(rows_json_out, col_names[c][..]);
+                } else {
+                    var cname: u8[>..] = []; format(cname, "c", c);
+                    json::format_key(rows_json_out, cname[..]);
+                }
+                if p + 4 > body.len { rows_json_out.append("null"); break; }
+                let raw_len = pg_read_be32(body, p);
+                p += 4;
+                // PostgreSQL -1 length = 0xFFFFFFFF -> SQL NULL
+                if raw_len == 4294967295 || raw_len < 0 {
+                    rows_json_out.append("null");
+                } else if p + raw_len <= body.len {
+                    json::format_string(rows_json_out, body[p..p + raw_len]);
+                    p += raw_len;
+                } else {
+                    rows_json_out.append("null");
+                    break;
+                }
+            }
+            rows_json_out.push('}');
+            row_count += 1;
+        }
+        pos += 1 + flen;
+    }
+    rows_json_out.push(']');
+    return row_count;
 }

@@ -1,6 +1,6 @@
 package {
     name = "kboot_orm"
-    version = "0.2.0"
+    version = "0.3.0"
     license = "MIT"
     description = "Eloquent-inspired Typed ORM for K: native SQLite3 C FFI driver (WAL, prepared statements, transactions), pure-K PostgreSQL v3 wire driver, fluent QueryBuilder, schema migrations, and DDD Transactional Outbox."
     edition = "2026"
