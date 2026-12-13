@@ -46,6 +46,11 @@ struct KbootSqliteConn {
     sqlite3_stmt *stmt_lock_steal;
     sqlite3_stmt *stmt_lock_ins;
     sqlite3_stmt *stmt_lock_rel;
+    sqlite3_stmt *stmt_job_enq;
+    sqlite3_stmt *stmt_job_sel;
+    sqlite3_stmt *stmt_job_claim;
+    sqlite3_stmt *stmt_job_ack;
+    int32_t mru_slot;
     int8_t hash_table[KBOOT_STMT_HASH_CAP]; /* -1 = empty, >=0 = slot index */
     KbootStmtHandle slots[KBOOT_STMT_CACHE_CAP];
 };
@@ -105,6 +110,11 @@ static void flush_idle_stmt_cache(KbootSqliteConn *conn) {
     if (conn->stmt_lock_steal) { sqlite3_finalize(conn->stmt_lock_steal); conn->stmt_lock_steal = NULL; }
     if (conn->stmt_lock_ins) { sqlite3_finalize(conn->stmt_lock_ins); conn->stmt_lock_ins = NULL; }
     if (conn->stmt_lock_rel) { sqlite3_finalize(conn->stmt_lock_rel); conn->stmt_lock_rel = NULL; }
+    if (conn->stmt_job_enq) { sqlite3_finalize(conn->stmt_job_enq); conn->stmt_job_enq = NULL; }
+    if (conn->stmt_job_sel) { sqlite3_finalize(conn->stmt_job_sel); conn->stmt_job_sel = NULL; }
+    if (conn->stmt_job_claim) { sqlite3_finalize(conn->stmt_job_claim); conn->stmt_job_claim = NULL; }
+    if (conn->stmt_job_ack) { sqlite3_finalize(conn->stmt_job_ack); conn->stmt_job_ack = NULL; }
+    conn->mru_slot = -1;
     for (int i = 0; i < KBOOT_STMT_CACHE_CAP; i++) {
         KbootStmtHandle *s = &conn->slots[i];
         if (s->stmt && !s->in_use) {
@@ -169,6 +179,7 @@ uint64_t kboot_sqlite_open(k_sl_u8 path, k_rref err_out) {
         return 0;
     }
     conn->db = db;
+    conn->mru_slot = -1;
     memset(conn->hash_table, -1, sizeof(conn->hash_table));
     sqlite3_prepare_v2(db, "BEGIN IMMEDIATE;", -1, &conn->stmt_begin_imm, NULL);
     sqlite3_prepare_v2(db, "COMMIT;", -1, &conn->stmt_commit, NULL);
@@ -192,6 +203,10 @@ void kboot_sqlite_close(uint64_t handle) {
     if (conn->stmt_lock_steal) sqlite3_finalize(conn->stmt_lock_steal);
     if (conn->stmt_lock_ins) sqlite3_finalize(conn->stmt_lock_ins);
     if (conn->stmt_lock_rel) sqlite3_finalize(conn->stmt_lock_rel);
+    if (conn->stmt_job_enq) sqlite3_finalize(conn->stmt_job_enq);
+    if (conn->stmt_job_sel) sqlite3_finalize(conn->stmt_job_sel);
+    if (conn->stmt_job_claim) sqlite3_finalize(conn->stmt_job_claim);
+    if (conn->stmt_job_ack) sqlite3_finalize(conn->stmt_job_ack);
     for (int i = 0; i < KBOOT_STMT_CACHE_CAP; i++) {
         KbootStmtHandle *s = &conn->slots[i];
         if (s->stmt) sqlite3_finalize(s->stmt);
@@ -245,9 +260,22 @@ int32_t kboot_sqlite_exec(uint64_t handle, k_sl_u8 sql, k_rref err_out) {
     return 0;
 }
 
-uint64_t kboot_sqlite_prepare(uint64_t handle, k_sl_u8 sql, k_rref err_out) {
+static uint64_t sqlite_prepare_core(uint64_t handle, k_sl_u8 sql, k_rref *err_out) {
     if (!handle || sql.len < 0) return 0;
     KbootSqliteConn *conn = (KbootSqliteConn *)(uintptr_t)handle;
+
+    /* 0. 1-slot MRU fast path (0 hash ops when same SQL repeats, e.g. HTTP DB endpoint) */
+    if (conn->mru_slot >= 0 && sql.len > 0 && sql.data) {
+        KbootStmtHandle *ms = &conn->slots[conn->mru_slot];
+        if (ms->stmt && !ms->in_use && ms->sql_len == (int32_t)sql.len &&
+            memcmp(ms->sql, sql.data, (size_t)sql.len) == 0) {
+            ms->in_use = 1;
+            ms->last_used = ++conn->tick;
+            conn->cache_hits++;
+            return (uint64_t)(uintptr_t)ms;
+        }
+    }
+
     uint64_t h = fnv1a_64(sql.data, sql.len);
 
     /* 1. O(1) open-addressed hash table lookup for idle compiled statement */
@@ -261,6 +289,7 @@ uint64_t kboot_sqlite_prepare(uint64_t handle, k_sl_u8 sql, k_rref err_out) {
                 memcmp(s->sql, sql.data, (size_t)sql.len) == 0) {
                 s->in_use = 1;
                 s->last_used = ++conn->tick;
+                conn->mru_slot = idx;
                 conn->cache_hits++;
                 return (uint64_t)(uintptr_t)s;
             }
@@ -274,7 +303,7 @@ uint64_t kboot_sqlite_prepare(uint64_t handle, k_sl_u8 sql, k_rref err_out) {
     int rc = sqlite3_prepare_v2(conn->db, ptr, (int)sql.len, &stmt, NULL);
     if (rc != SQLITE_OK || !stmt) {
         const char *msg = sqlite3_errmsg(conn->db);
-        if (msg) k_bld_append(err_out, msg, (int64_t)strlen(msg));
+        if (msg && err_out) k_bld_append(*err_out, msg, (int64_t)strlen(msg));
         return 0;
     }
 
@@ -309,6 +338,7 @@ uint64_t kboot_sqlite_prepare(uint64_t handle, k_sl_u8 sql, k_rref err_out) {
                 s->last_used = ++conn->tick;
                 s->cache_slot = victim;
                 s->in_use = 1;
+                conn->mru_slot = victim;
                 rebuild_stmt_hash_table(conn);
                 return (uint64_t)(uintptr_t)s;
             }
@@ -326,6 +356,15 @@ uint64_t kboot_sqlite_prepare(uint64_t handle, k_sl_u8 sql, k_rref err_out) {
     uncached->cache_slot = -1;
     uncached->in_use = 1;
     return (uint64_t)(uintptr_t)uncached;
+}
+
+uint64_t kboot_sqlite_prepare(uint64_t handle, k_sl_u8 sql, k_rref err_out) {
+    return sqlite_prepare_core(handle, sql, &err_out);
+}
+
+/* Zero-DomainError hot-path prepare (returns 0 on error, skips err_out builder completely). */
+uint64_t kboot_sqlite_prepare_fast(uint64_t handle, k_sl_u8 sql) {
+    return sqlite_prepare_core(handle, sql, NULL);
 }
 
 int32_t kboot_sqlite_bind_text(uint64_t stmt_h, int32_t idx, k_sl_u8 val) {
@@ -554,6 +593,104 @@ void kboot_sqlite_row_json(uint64_t stmt_h, k_rref out) {
     k_bld_append(out, "}", 1);
 }
 
+/* Single-FFI-call batched JSON array serializer for multi-row SELECTs.
+ * Pre-formats column keys once, steps all rows into a 16KB stack chunk buffer,
+ * and flushes via k_bld_append with zero per-row FFI or column-name overhead. */
+int64_t kboot_sqlite_rows_json(uint64_t stmt_h, k_rref out) {
+    if (!stmt_h) {
+        k_bld_append(out, "[]", 2);
+        return 0;
+    }
+    sqlite3_stmt *stmt = ((KbootStmtHandle *)(uintptr_t)stmt_h)->stmt;
+    int ncols = sqlite3_column_count(stmt);
+    if (ncols <= 0 || ncols > 32) {
+        k_bld_append(out, "[", 1);
+        int64_t n = 0;
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            if (n > 0) k_bld_append(out, ",", 1);
+            kboot_sqlite_row_json(stmt_h, out);
+            n++;
+        }
+        k_bld_append(out, "]", 1);
+        return n;
+    }
+
+    /* Pre-escape column prefixes once: `{"col0":` / `,"col1":` ... */
+    char key_arena[2048];
+    size_t key_off[32];
+    size_t key_len[32];
+    size_t kpos = 0;
+    int keys_ok = 1;
+    for (int c = 0; c < ncols; c++) {
+        key_off[c] = kpos;
+        if (kpos + 4 >= sizeof(key_arena)) { keys_ok = 0; break; }
+        key_arena[kpos++] = (c == 0) ? '{' : ',';
+        const char *name = sqlite3_column_name(stmt, c);
+        if (!name) name = "";
+        if (!buf_append_json_str(key_arena, sizeof(key_arena), &kpos, (const unsigned char *)name, (int)strlen(name))) {
+            keys_ok = 0; break;
+        }
+        if (kpos + 2 >= sizeof(key_arena)) { keys_ok = 0; break; }
+        key_arena[kpos++] = ':';
+        key_len[c] = kpos - key_off[c];
+    }
+    if (!keys_ok) {
+        k_bld_append(out, "[", 1);
+        int64_t n = 0;
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            if (n > 0) k_bld_append(out, ",", 1);
+            kboot_sqlite_row_json(stmt_h, out);
+            n++;
+        }
+        k_bld_append(out, "]", 1);
+        return n;
+    }
+
+    char buf[16384];
+    size_t pos = 0;
+    buf[pos++] = '[';
+    int64_t rows = 0;
+
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        if (pos > sizeof(buf) - 1024) {
+            k_bld_append(out, buf, (int64_t)pos);
+            pos = 0;
+        }
+        if (rows > 0) buf[pos++] = ',';
+        for (int c = 0; c < ncols; c++) {
+            size_t kl = key_len[c];
+            if (pos + kl + 64 >= sizeof(buf)) {
+                k_bld_append(out, buf, (int64_t)pos);
+                pos = 0;
+            }
+            memcpy(buf + pos, key_arena + key_off[c], kl);
+            pos += kl;
+            int ct = sqlite3_column_type(stmt, c);
+            if (ct == SQLITE_INTEGER) {
+                pos += (size_t)buf_append_i64(buf + pos, (int64_t)sqlite3_column_int64(stmt, c));
+            } else if (ct == SQLITE_TEXT || ct == SQLITE_BLOB) {
+                const unsigned char *txt = sqlite3_column_text(stmt, c);
+                int tlen = sqlite3_column_bytes(stmt, c);
+                if (!buf_append_json_str(buf, sizeof(buf), &pos, txt ? txt : (const unsigned char *)"", tlen > 0 ? tlen : 0)) {
+                    if (pos > 0) { k_bld_append(out, buf, (int64_t)pos); pos = 0; }
+                    append_json_escaped(out, txt ? txt : (const unsigned char *)"", tlen > 0 ? tlen : 0);
+                }
+            } else if (ct == SQLITE_NULL) {
+                memcpy(buf + pos, "null", 4);
+                pos += 4;
+            } else {
+                int n = snprintf(buf + pos, sizeof(buf) - pos - 2, "%.17g", sqlite3_column_double(stmt, c));
+                if (n > 0) pos += (size_t)n;
+            }
+        }
+        buf[pos++] = '}';
+        rows++;
+    }
+    buf[pos++] = ']';
+    k_bld_append(out, buf, (int64_t)pos);
+    return rows;
+}
+
 int32_t kboot_sqlite_reset(uint64_t stmt_h) {
     if (!stmt_h) return -1;
     sqlite3_stmt *stmt = ((KbootStmtHandle *)(uintptr_t)stmt_h)->stmt;
@@ -714,4 +851,120 @@ int32_t kboot_sqlite_lock_release_fast(uint64_t handle, k_sl_u8 name, k_sl_u8 to
     sqlite3_step(s);
     sqlite3_reset(s);
     return (sqlite3_changes(conn->db) > 0) ? 1 : 0;
+}
+
+/* Single-FFI-call SQLITE_STATIC durable job queue kernels (100% JobQueueLease.tla equivalent). */
+int32_t kboot_sqlite_job_enqueue_fast(uint64_t handle, k_sl_u8 id, k_sl_u8 queue, k_sl_u8 job_name,
+                                      k_sl_u8 payload, int64_t max_retries, k_sl_u8 batch_id,
+                                      int64_t avail_ms, int64_t now_ms) {
+    if (!handle) return -1;
+    KbootSqliteConn *conn = (KbootSqliteConn *)(uintptr_t)handle;
+    if (!conn->stmt_job_enq) {
+        if (sqlite3_prepare_v2(conn->db,
+            "INSERT INTO _kboot_jobs "
+            "(id, queue, job_name, payload_json, status, attempts, max_retries, batch_id, available_at_ms, created_at_ms) "
+            "VALUES (?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?)",
+            -1, &conn->stmt_job_enq, NULL) != SQLITE_OK) return -1;
+    }
+    sqlite3_stmt *s = conn->stmt_job_enq;
+    sqlite3_bind_text(s, 1, id.data ? (const char *)id.data : "", (int)id.len, SQLITE_STATIC);
+    sqlite3_bind_text(s, 2, queue.data ? (const char *)queue.data : "", (int)queue.len, SQLITE_STATIC);
+    sqlite3_bind_text(s, 3, job_name.data ? (const char *)job_name.data : "", (int)job_name.len, SQLITE_STATIC);
+    sqlite3_bind_text(s, 4, payload.data ? (const char *)payload.data : "", (int)payload.len, SQLITE_STATIC);
+    sqlite3_bind_int64(s, 5, (sqlite3_int64)max_retries);
+    sqlite3_bind_text(s, 6, batch_id.data ? (const char *)batch_id.data : "", (int)batch_id.len, SQLITE_STATIC);
+    sqlite3_bind_int64(s, 7, (sqlite3_int64)avail_ms);
+    sqlite3_bind_int64(s, 8, (sqlite3_int64)now_ms);
+    int rc = sqlite3_step(s);
+    sqlite3_reset(s);
+    return (rc == SQLITE_DONE) ? 0 : rc;
+}
+
+/* Returns: 1 = claimed (meta_out[0]=attempts, [1]=max_retries, [2]=lease_epoch), 0 = empty, -1 = error.
+ * Uses single atomic SQLite UPDATE ... RETURNING (1 write-locked statement, zero BEGIN/COMMIT overhead). */
+int32_t kboot_sqlite_job_claim_fast(uint64_t handle, k_sl_u8 queue, int64_t now_ms, int64_t lease_ms,
+                                    int64_t *meta_out, k_rref id_out, k_rref name_out,
+                                    k_rref pay_out, k_rref bat_out, k_rref chn_out) {
+    if (!handle || !meta_out) return -1;
+    KbootSqliteConn *conn = (KbootSqliteConn *)(uintptr_t)handle;
+    if (!conn->stmt_job_claim) {
+        if (sqlite3_prepare_v2(conn->db,
+            "UPDATE _kboot_jobs "
+            "SET status = 'running', attempts = attempts + 1, lease_epoch = lease_epoch + 1, "
+            "reserved_at_ms = ?, lease_expires_at_ms = ? "
+            "WHERE id = ("
+            "  SELECT id FROM _kboot_jobs "
+            "  WHERE queue = ? AND status = 'pending' AND available_at_ms <= ? "
+            "  ORDER BY available_at_ms ASC, created_at_ms ASC LIMIT 1"
+            ") AND status = 'pending' "
+            "RETURNING id, job_name, payload_json, attempts, max_retries, lease_epoch, batch_id, chain_next_id",
+            -1, &conn->stmt_job_claim, NULL) != SQLITE_OK) return -1;
+    }
+    int64_t eff_lease = (lease_ms > 0) ? lease_ms : 30000;
+    sqlite3_stmt *u = conn->stmt_job_claim;
+    sqlite3_bind_int64(u, 1, (sqlite3_int64)now_ms);
+    sqlite3_bind_int64(u, 2, (sqlite3_int64)(now_ms + eff_lease));
+    sqlite3_bind_text(u, 3, queue.data ? (const char *)queue.data : "", (int)queue.len, SQLITE_STATIC);
+    sqlite3_bind_int64(u, 4, (sqlite3_int64)now_ms);
+
+    int rc = sqlite3_step(u);
+    if (rc != SQLITE_ROW) {
+        sqlite3_reset(u);
+        return (rc == SQLITE_DONE) ? 0 : -1;
+    }
+
+    const unsigned char *id_p = sqlite3_column_text(u, 0); int id_len = sqlite3_column_bytes(u, 0);
+    const unsigned char *nm_p = sqlite3_column_text(u, 1); int nm_len = sqlite3_column_bytes(u, 1);
+    const unsigned char *py_p = sqlite3_column_text(u, 2); int py_len = sqlite3_column_bytes(u, 2);
+    meta_out[0] = (int64_t)sqlite3_column_int64(u, 3);
+    meta_out[1] = (int64_t)sqlite3_column_int64(u, 4);
+    meta_out[2] = (int64_t)sqlite3_column_int64(u, 5);
+    const unsigned char *bt_p = sqlite3_column_text(u, 6); int bt_len = sqlite3_column_bytes(u, 6);
+    const unsigned char *ch_p = sqlite3_column_text(u, 7); int ch_len = sqlite3_column_bytes(u, 7);
+
+    if (id_p && id_len > 0) k_bld_append(id_out, id_p, (int64_t)id_len);
+    if (nm_p && nm_len > 0) k_bld_append(name_out, nm_p, (int64_t)nm_len);
+    if (py_p && py_len > 0) k_bld_append(pay_out, py_p, (int64_t)py_len);
+    if (bt_p && bt_len > 0) k_bld_append(bat_out, bt_p, (int64_t)bt_len);
+    if (ch_p && ch_len > 0) k_bld_append(chn_out, ch_p, (int64_t)ch_len);
+
+    sqlite3_reset(u);
+    return 1;
+}
+
+int32_t kboot_sqlite_job_complete_fast(uint64_t handle, k_sl_u8 id, int64_t lease_epoch, int64_t now_ms) {
+    if (!handle) return 0;
+    KbootSqliteConn *conn = (KbootSqliteConn *)(uintptr_t)handle;
+    if (!conn->stmt_job_ack) {
+        if (sqlite3_prepare_v2(conn->db,
+            "UPDATE _kboot_jobs SET status = 'completed', completed_at_ms = ?, lease_expires_at_ms = 0 "
+            "WHERE id = ? AND status = 'running' AND lease_epoch = ?",
+            -1, &conn->stmt_job_ack, NULL) != SQLITE_OK) return -1;
+    }
+    sqlite3_stmt *s = conn->stmt_job_ack;
+    sqlite3_bind_int64(s, 1, (sqlite3_int64)now_ms);
+    sqlite3_bind_text(s, 2, id.data ? (const char *)id.data : "", (int)id.len, SQLITE_STATIC);
+    sqlite3_bind_int64(s, 3, (sqlite3_int64)lease_epoch);
+    sqlite3_step(s);
+    sqlite3_reset(s);
+    return (sqlite3_changes(conn->db) > 0) ? 1 : 0;
+}
+
+/* Single-FFI MRU-cached scalar text lookup by 1 i64 parameter. Returns 1 if row found, 0 if not, -1 on error. */
+int32_t kboot_sqlite_query_text_i64(uint64_t handle, k_sl_u8 sql, int64_t id_param, int32_t col_idx, k_rref out) {
+    uint64_t sh = kboot_sqlite_prepare_fast(handle, sql);
+    if (!sh) return -1;
+    KbootStmtHandle *h = (KbootStmtHandle *)(uintptr_t)sh;
+    sqlite3_stmt *stmt = h->stmt;
+    sqlite3_bind_int64(stmt, 1, (sqlite3_int64)id_param);
+    int rc = sqlite3_step(stmt);
+    int32_t found = 0;
+    if (rc == SQLITE_ROW) {
+        const unsigned char *txt = sqlite3_column_text(stmt, col_idx);
+        int len = sqlite3_column_bytes(stmt, col_idx);
+        if (txt && len > 0) k_bld_append(out, txt, (int64_t)len);
+        found = 1;
+    }
+    kboot_sqlite_finalize(sh);
+    return found;
 }

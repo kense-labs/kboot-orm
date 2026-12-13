@@ -124,7 +124,68 @@ int main(void) {
     assert(ep2 == 2); /* strictly monotonic fencing epoch */
     free(cval.data);
 
-    /* 8. Null/zero/invalid edge cases */
+    /* 8. v0.8.0 kernels: rows_json (100 rows + empty), prepare_fast MRU, query_text_i64, job queue fast path */
+    assert(kboot_sqlite_exec(db, sl("CREATE TABLE items_b (id INTEGER PRIMARY KEY, slug TEXT, name TEXT);"), &err) == 0);
+    for (int i = 1; i <= 100; i++) {
+        char qins[128];
+        snprintf(qins, sizeof(qins), "INSERT INTO items_b VALUES (%d, 'item-%d', 'Item %d');", i, i, i);
+        assert(kboot_sqlite_exec(db, sl(qins), &err) == 0);
+    }
+    uint64_t sr = kboot_sqlite_prepare_fast(db, sl("SELECT id, slug, name FROM items_b ORDER BY id ASC LIMIT 100"));
+    assert(sr != 0);
+    TestBuf arr = {0};
+    assert(kboot_sqlite_rows_json(sr, &arr) == 100);
+    assert(arr.data[0] == '[' && arr.data[arr.len - 1] == ']');
+    assert(strstr(arr.data, "\"slug\":\"item-100\"") != NULL);
+    kboot_sqlite_finalize(sr);
+    /* Second prepare_fast hits 1-slot MRU path */
+    int64_t mru_before = kboot_sqlite_cache_hits(db);
+    uint64_t sr2 = kboot_sqlite_prepare_fast(db, sl("SELECT id, slug, name FROM items_b ORDER BY id ASC LIMIT 100"));
+    assert(sr2 != 0 && kboot_sqlite_cache_hits(db) == mru_before + 1);
+    kboot_sqlite_finalize(sr2);
+    /* Empty rows_json returns [] */
+    uint64_t se = kboot_sqlite_prepare_fast(db, sl("SELECT id FROM items_b WHERE id = 99999"));
+    assert(se != 0);
+    arr.len = 0;
+    assert(kboot_sqlite_rows_json(se, &arr) == 0);
+    assert(strcmp(arr.data, "[]") == 0);
+    kboot_sqlite_finalize(se);
+    free(arr.data);
+
+    /* Scalar i64 text lookup */
+    TestBuf qtxt = {0};
+    assert(kboot_sqlite_query_text_i64(db, sl("SELECT slug FROM items_b WHERE id = ? LIMIT 1"), 42, 0, &qtxt) == 1);
+    assert(strcmp(qtxt.data, "item-42") == 0);
+    qtxt.len = 0;
+    assert(kboot_sqlite_query_text_i64(db, sl("SELECT slug FROM items_b WHERE id = ? LIMIT 1"), 9999, 0, &qtxt) == 0);
+    free(qtxt.data);
+
+    /* Single-statement UPDATE ... RETURNING job queue fast kernels + stale epoch fencing */
+    assert(kboot_sqlite_exec(db, sl(
+        "CREATE TABLE _kboot_jobs ("
+        "  id TEXT PRIMARY KEY, queue TEXT NOT NULL, job_name TEXT NOT NULL, payload_json TEXT NOT NULL,"
+        "  status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,"
+        "  max_retries INTEGER NOT NULL DEFAULT 3, lease_epoch INTEGER NOT NULL DEFAULT 0,"
+        "  lease_expires_at_ms INTEGER NOT NULL DEFAULT 0, batch_id TEXT NOT NULL DEFAULT '',"
+        "  chain_next_id TEXT NOT NULL DEFAULT '', available_at_ms INTEGER NOT NULL,"
+        "  reserved_at_ms INTEGER NOT NULL DEFAULT 0, completed_at_ms INTEGER NOT NULL DEFAULT 0,"
+        "  created_at_ms INTEGER NOT NULL);"
+        "CREATE INDEX idx_jobs_c ON _kboot_jobs(queue, available_at_ms, created_at_ms) WHERE status = 'pending';"
+    ), &err) == 0);
+    assert(kboot_sqlite_job_enqueue_fast(db, sl("job_1"), sl("default"), sl("mail"), sl("{\"ok\":1}"), 3, sl(""), 1000, 1000) == 0);
+    int64_t jmeta[3] = {0, 0, 0};
+    TestBuf jid = {0}, jnm = {0}, jpy = {0}, jbt = {0}, jch = {0};
+    assert(kboot_sqlite_job_claim_fast(db, sl("default"), 1000, 30000, jmeta, &jid, &jnm, &jpy, &jbt, &jch) == 1);
+    assert(strcmp(jid.data, "job_1") == 0 && strcmp(jnm.data, "mail") == 0 && jmeta[0] == 1 && jmeta[2] == 1);
+    /* Empty queue returns 0 */
+    assert(kboot_sqlite_job_claim_fast(db, sl("default"), 1000, 30000, jmeta, &jid, &jnm, &jpy, &jbt, &jch) == 0);
+    /* Stale epoch rejected; matching epoch succeeds once */
+    assert(kboot_sqlite_job_complete_fast(db, sl("job_1"), 99, 1050) == 0);
+    assert(kboot_sqlite_job_complete_fast(db, sl("job_1"), 1, 1050) == 1);
+    assert(kboot_sqlite_job_complete_fast(db, sl("job_1"), 1, 1051) == 0);
+    free(jid.data); free(jnm.data); free(jpy.data); free(jbt.data); free(jch.data);
+
+    /* 9. Null/zero/invalid edge cases */
     k_sl_u8 null_sl = { NULL, 0 };
     assert(kboot_sqlite_prepare(0, q, &err) == 0);
     assert(kboot_sqlite_prepare(db, sl("SELECT * FROM nonexistent_tbl"), &err) == 0);

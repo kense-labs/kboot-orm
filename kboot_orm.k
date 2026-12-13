@@ -34,6 +34,7 @@ extern fn sqlite_open_raw(path: const u8[:], err_out: u8[>..]&) -> u64 = "kboot_
 extern fn sqlite_close_raw(db: u64) = "kboot_sqlite_close";
 extern fn sqlite_exec_raw(db: u64, sql: const u8[:], err_out: u8[>..]&) -> i32 = "kboot_sqlite_exec";
 extern fn sqlite_prepare_raw(db: u64, sql: const u8[:], err_out: u8[>..]&) -> u64 = "kboot_sqlite_prepare";
+extern fn sqlite_prepare_fast(db: u64, sql: const u8[:]) -> u64 = "kboot_sqlite_prepare_fast";
 extern fn sqlite_bind_text(stmt: u64, idx: i32, val: const u8[:]) -> i32 = "kboot_sqlite_bind_text";
 extern fn sqlite_bind_int(stmt: u64, idx: i32, val: i64) -> i32 = "kboot_sqlite_bind_int";
 extern fn sqlite_bind_real(stmt: u64, idx: i32, val: f64) -> i32 = "kboot_sqlite_bind_real";
@@ -50,12 +51,21 @@ extern fn sqlite_finalize(stmt: u64) = "kboot_sqlite_finalize";
 extern fn sqlite_changes(db: u64) -> i64 = "kboot_sqlite_changes";
 extern fn sqlite_errmsg(db: u64, out: u8[>..]&) -> i32 = "kboot_sqlite_errmsg";
 extern fn sqlite_row_json(stmt: u64, out: u8[>..]&) = "kboot_sqlite_row_json";
+extern fn sqlite_rows_json(stmt: u64, out: u8[>..]&) -> i64 = "kboot_sqlite_rows_json";
 extern fn sqlite_cache_hits(db: u64) -> i64 = "kboot_sqlite_cache_hits";
 extern fn sqlite_cache_misses(db: u64) -> i64 = "kboot_sqlite_cache_misses";
 extern fn sqlite_cache_put_fast(db: u64, key: const u8[:], val: const u8[:], exp_ms: i64) -> i32 = "kboot_sqlite_cache_put_fast";
 extern fn sqlite_cache_get_fast(db: u64, key: const u8[:], now_ms: i64, val_out: u8[>..]&) -> i32 = "kboot_sqlite_cache_get_fast";
 extern fn sqlite_lock_acquire_fast(db: u64, name: const u8[:], tok: const u8[:], exp_ms: i64, now_ms: i64) -> i64 = "kboot_sqlite_lock_acquire_fast";
 extern fn sqlite_lock_release_fast(db: u64, name: const u8[:], tok: const u8[:], epoch: i64) -> i32 = "kboot_sqlite_lock_release_fast";
+extern fn sqlite_job_enqueue_fast(db: u64, id: const u8[:], queue: const u8[:], job_name: const u8[:],
+                                  payload: const u8[:], max_retries: i64, batch_id: const u8[:],
+                                  avail_ms: i64, now_ms: i64) -> i32 = "kboot_sqlite_job_enqueue_fast";
+extern fn sqlite_job_claim_fast(db: u64, queue: const u8[:], now_ms: i64, lease_ms: i64,
+                                meta_out: i64[3]&, id_out: u8[>..]&, name_out: u8[>..]&,
+                                pay_out: u8[>..]&, bat_out: u8[>..]&, chn_out: u8[>..]&) -> i32 = "kboot_sqlite_job_claim_fast";
+extern fn sqlite_job_complete_fast(db: u64, id: const u8[:], lease_epoch: i64, now_ms: i64) -> i32 = "kboot_sqlite_job_complete_fast";
+extern fn sqlite_query_text_i64(db: u64, sql: const u8[:], id_param: i64, col_idx: i32, out: u8[>..]&) -> i32 = "kboot_sqlite_query_text_i64";
 
 // ---------------------------------------------------------------------------
 // High-Level Database Handle & Transactions
@@ -102,6 +112,18 @@ fn db_prepare(db: const Db&, sql: const u8[:]) -> u64, kboot_ddd::DomainError {
     return stmt, kboot_ddd::ok_err();
 }
 
+// Zero-DomainError cached prepare for hot-path handlers (returns 0 on error).
+fn db_prepare_fast(db: const Db&, sql: const u8[:]) -> u64 {
+    if db.handle == 0 { return 0; }
+    return sqlite_prepare_fast(db.handle, sql);
+}
+
+// Single-FFI cached scalar text lookup by i64 key (eliminates 4 FFI crossings on common PK lookups).
+fn db_query_text_i64(db: const Db&, sql: const u8[:], id_param: i64, col_idx: i32, out: u8[>..]&) -> bool {
+    if db.handle == 0 { return false; }
+    return sqlite_query_text_i64(db.handle, sql, id_param, col_idx, out) == 1;
+}
+
 fn db_begin(db: const Db&) -> kboot_ddd::DomainError { return db_exec(db, "BEGIN IMMEDIATE;"); }
 fn db_commit(db: const Db&) -> kboot_ddd::DomainError { return db_exec(db, "COMMIT;"); }
 fn db_rollback(db: const Db&) -> kboot_ddd::DomainError { return db_exec(db, "ROLLBACK;"); }
@@ -113,6 +135,11 @@ fn stmt_text(stmt: u64, col: i32, out: u8[>..]&) {
 // Serialize current SQLite result row as a JSON object via single-call native FFI.
 fn row_to_json(stmt: u64, out: u8[>..]&) {
     sqlite_row_json(stmt, out);
+}
+
+// Step and serialize all remaining rows from `stmt` as a JSON array in a single native C FFI call.
+fn rows_to_json(stmt: u64, out: u8[>..]&) -> i64 {
+    return sqlite_rows_json(stmt, out);
 }
 
 fn db_cache_hits(db: const Db&) -> i64 {
