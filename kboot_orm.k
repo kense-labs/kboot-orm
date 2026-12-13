@@ -66,6 +66,8 @@ extern fn sqlite_job_claim_fast(db: u64, queue: const u8[:], now_ms: i64, lease_
                                 pay_out: u8[>..]&, bat_out: u8[>..]&, chn_out: u8[>..]&) -> i32 = "kboot_sqlite_job_claim_fast";
 extern fn sqlite_job_complete_fast(db: u64, id: const u8[:], lease_epoch: i64, now_ms: i64) -> i32 = "kboot_sqlite_job_complete_fast";
 extern fn sqlite_query_text_i64(db: u64, sql: const u8[:], id_param: i64, col_idx: i32, out: u8[>..]&) -> i32 = "kboot_sqlite_query_text_i64";
+extern fn sqlite_query_row_json_i64(db: u64, sql: const u8[:], id_param: i64, out: u8[>..]&) -> i32 = "kboot_sqlite_query_row_json_i64";
+extern fn sqlite_query_rows_json(db: u64, sql: const u8[:], out: u8[>..]&) -> i64 = "kboot_sqlite_query_rows_json";
 
 // ---------------------------------------------------------------------------
 // High-Level Database Handle & Transactions
@@ -122,6 +124,18 @@ fn db_prepare_fast(db: const Db&, sql: const u8[:]) -> u64 {
 fn db_query_text_i64(db: const Db&, sql: const u8[:], id_param: i64, col_idx: i32, out: u8[>..]&) -> bool {
     if db.handle == 0 { return false; }
     return sqlite_query_text_i64(db.handle, sql, id_param, col_idx, out) == 1;
+}
+
+// Single-FFI cached JSON object lookup by i64 key.
+fn db_query_row_json_i64(db: const Db&, sql: const u8[:], id_param: i64, out: u8[>..]&) -> bool {
+    if db.handle == 0 { return false; }
+    return sqlite_query_row_json_i64(db.handle, sql, id_param, out) == 1;
+}
+
+// Single-FFI cached multi-row JSON array query.
+fn db_query_rows_json(db: const Db&, sql: const u8[:], out: u8[>..]&) -> i64 {
+    if db.handle == 0 { return -1; }
+    return sqlite_query_rows_json(db.handle, sql, out);
 }
 
 fn db_begin(db: const Db&) -> kboot_ddd::DomainError { return db_exec(db, "BEGIN IMMEDIATE;"); }

@@ -152,12 +152,20 @@ int main(void) {
     kboot_sqlite_finalize(se);
     free(arr.data);
 
-    /* Scalar i64 text lookup */
+    /* Scalar i64 text, single-row JSON, and multi-row JSON queries */
     TestBuf qtxt = {0};
     assert(kboot_sqlite_query_text_i64(db, sl("SELECT slug FROM items_b WHERE id = ? LIMIT 1"), 42, 0, &qtxt) == 1);
     assert(strcmp(qtxt.data, "item-42") == 0);
     qtxt.len = 0;
     assert(kboot_sqlite_query_text_i64(db, sl("SELECT slug FROM items_b WHERE id = ? LIMIT 1"), 9999, 0, &qtxt) == 0);
+    qtxt.len = 0;
+    assert(kboot_sqlite_query_row_json_i64(db, sl("SELECT id, slug, name FROM items_b WHERE id = ? LIMIT 1"), 42, &qtxt) == 1);
+    assert(strstr(qtxt.data, "\"slug\":\"item-42\"") != NULL);
+    qtxt.len = 0;
+    assert(kboot_sqlite_query_row_json_i64(db, sl("SELECT id, slug, name FROM items_b WHERE id = ? LIMIT 1"), 9999, &qtxt) == 0);
+    qtxt.len = 0;
+    assert(kboot_sqlite_query_rows_json(db, sl("SELECT id, slug, name FROM items_b ORDER BY id ASC LIMIT 100"), &qtxt) == 100);
+    assert(qtxt.data[0] == '[' && strstr(qtxt.data, "\"slug\":\"item-100\"") != NULL);
     free(qtxt.data);
 
     /* Single-statement UPDATE ... RETURNING job queue fast kernels + stale epoch fencing */

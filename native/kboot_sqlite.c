@@ -146,10 +146,12 @@ uint64_t kboot_sqlite_open(k_sl_u8 path, k_rref err_out) {
         k_bld_append(err_out, m, (int64_t)strlen(m));
         return 0;
     }
+    int is_mem = (strcmp(cpath, ":memory:") == 0);
     sqlite3 *db = NULL;
+    /* Share-nothing per-thread/per-process connection: NOMUTEX eliminates per-step SQLite mutex overhead (matching rusqlite). */
     int rc = sqlite3_open_v2(
         cpath, &db,
-        SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
+        SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX,
         NULL
     );
     if (heap_path) free(cpath);
@@ -160,16 +162,20 @@ uint64_t kboot_sqlite_open(k_sl_u8 path, k_rref err_out) {
         return 0;
     }
     sqlite3_busy_timeout(db, 5000);
-    sqlite3_exec(
-        db,
-        "PRAGMA journal_mode=WAL; "
-        "PRAGMA synchronous=NORMAL; "
-        "PRAGMA foreign_keys=ON; "
-        "PRAGMA temp_store=MEMORY; "
-        "PRAGMA cache_size=-32000; "
-        "PRAGMA mmap_size=268435456;",
-        NULL, NULL, NULL
-    );
+    if (is_mem) {
+        sqlite3_exec(db, "PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY;", NULL, NULL, NULL);
+    } else {
+        sqlite3_exec(
+            db,
+            "PRAGMA journal_mode=WAL; "
+            "PRAGMA synchronous=NORMAL; "
+            "PRAGMA foreign_keys=ON; "
+            "PRAGMA temp_store=MEMORY; "
+            "PRAGMA cache_size=-32000; "
+            "PRAGMA mmap_size=268435456;",
+            NULL, NULL, NULL
+        );
+    }
 
     KbootSqliteConn *conn = (KbootSqliteConn *)calloc(1, sizeof(KbootSqliteConn));
     if (!conn) {
@@ -967,4 +973,29 @@ int32_t kboot_sqlite_query_text_i64(uint64_t handle, k_sl_u8 sql, int64_t id_par
     }
     kboot_sqlite_finalize(sh);
     return found;
+}
+
+/* Single-FFI MRU-cached primary-key JSON row query (eliminates 4 FFI crossings per SELECT ... WHERE id = ?). */
+int32_t kboot_sqlite_query_row_json_i64(uint64_t handle, k_sl_u8 sql, int64_t id_param, k_rref out) {
+    uint64_t sh = kboot_sqlite_prepare_fast(handle, sql);
+    if (!sh) return -1;
+    KbootStmtHandle *h = (KbootStmtHandle *)(uintptr_t)sh;
+    sqlite3_stmt *stmt = h->stmt;
+    sqlite3_bind_int64(stmt, 1, (sqlite3_int64)id_param);
+    int32_t found = 0;
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+        kboot_sqlite_row_json(sh, out);
+        found = 1;
+    }
+    kboot_sqlite_finalize(sh);
+    return found;
+}
+
+/* Single-FFI MRU-cached multi-row JSON array query. Returns row count, or -1 on error. */
+int64_t kboot_sqlite_query_rows_json(uint64_t handle, k_sl_u8 sql, k_rref out) {
+    uint64_t sh = kboot_sqlite_prepare_fast(handle, sql);
+    if (!sh) return -1;
+    int64_t n = kboot_sqlite_rows_json(sh, out);
+    kboot_sqlite_finalize(sh);
+    return n;
 }
