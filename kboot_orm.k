@@ -1,4 +1,4 @@
-// KBoot ORM — 100% Pure-K Eloquent-inspired Typed ORM, Query Builder, Schema Migrations,
+// KBoot ORM — 100% Pure-K Typed ORM, Query Builder, Drift-Checked Migrations,
 // Transactional Outbox, Direct `extern "sqlite3"` Driver (WAL + Pure-K Statement LRU Cache),
 // & Pure-K PostgreSQL v3 Wire Driver.
 
@@ -24,6 +24,8 @@ decorator Indexed() on field;
 // ---------------------------------------------------------------------------
 
 let SQLITE_OK: i32 = 0;
+let SQLITE_BUSY: i32 = 5;
+let SQLITE_LOCKED: i32 = 6;
 let SQLITE_ROW: i32 = 100;
 let SQLITE_DONE: i32 = 101;
 let SQLITE_TYPE_INT: i32 = 1;
@@ -78,10 +80,10 @@ struct SqliteConnSlot {
     clock: u64 = 0,
     hits: i64 = 0,
     misses: i64 = 0,
-    cache: StmtCacheSlot[32] = [StmtCacheSlot { .. }; 32],
+    cache: StmtCacheSlot[64] = [StmtCacheSlot { .. }; 64],
 }
 
-var g_orm_pool: SqliteConnSlot[64] = [SqliteConnSlot { .. }; 64];
+var g_orm_pool: SqliteConnSlot[256] = [SqliteConnSlot { .. }; 256];
 var g_orm_lock_mem: u64 = 0;
 
 fn orm_lock_acquire() {
@@ -108,7 +110,7 @@ fn sql_fnv1a(s: const u8[:]) -> u64 {
 }
 
 fn orm_raw_db(db_h: u64) -> u64 {
-    if db_h == 0 || db_h > 64 { return 0; }
+    if db_h == 0 || db_h > 256 { return 0; }
     let idx = (db_h - 1) as i64;
     if !g_orm_pool[idx].active { return 0; }
     return g_orm_pool[idx].raw_db;
@@ -145,7 +147,7 @@ fn sqlite_open_raw(path: const u8[:], err_out: u8[>..]&) -> u64 {
 
     orm_lock_acquire();
     var slot_idx: i64 = -1;
-    for i in 64 {
+    for i in 256 {
         if !g_orm_pool[i].active {
             g_orm_pool[i] = SqliteConnSlot { active: true, raw_db: raw, .. };
             slot_idx = i;
@@ -155,17 +157,17 @@ fn sqlite_open_raw(path: const u8[:], err_out: u8[>..]&) -> u64 {
     orm_lock_release();
     if slot_idx < 0 {
         let _ = raw_sqlite3_close_v2(raw);
-        err_out.append("kboot_orm connection pool full (max 64)");
+        err_out.append("kboot_orm connection pool full (max 256)");
         return 0;
     }
     return (slot_idx + 1) as u64;
 }
 
 fn sqlite_close_raw(db_h: u64) {
-    if db_h == 0 || db_h > 64 { return; }
+    if db_h == 0 || db_h > 256 { return; }
     let idx = (db_h - 1) as i64;
     if !g_orm_pool[idx].active { return; }
-    for i in 32 {
+    for i in 64 {
         let st = g_orm_pool[idx].cache[i].stmt;
         if st != 0 {
             let _ = raw_sqlite3_finalize(st);
@@ -181,13 +183,23 @@ fn sqlite_close_raw(db_h: u64) {
     }
 }
 
+fn sqlite_exec_busy_retry(raw: u64, csql: const u8[:]) -> i32 {
+    var rc: i32 = SQLITE_BUSY;
+    for attempt in 8 {
+        rc = raw_sqlite3_exec(raw, csql[0], 0, 0, 0);
+        if rc != SQLITE_BUSY && rc != SQLITE_LOCKED { return rc; }
+        let _ = attempt;
+    }
+    return rc;
+}
+
 fn sqlite_exec_raw(db_h: u64, sql: const u8[:], err_out: u8[>..]&) -> i32 {
     let raw = orm_raw_db(db_h);
     if raw == 0 { err_out.append("database closed"); return 1; }
     var csql: u8[>..] = [];
     csql.append(sql);
     csql.push(0);
-    let rc = raw_sqlite3_exec(raw, csql[0], 0, 0, 0);
+    let rc = sqlite_exec_busy_retry(raw, csql[..]);
     if rc != SQLITE_OK {
         let p = raw_sqlite3_errmsg(raw);
         if p != 0 { let _ = ffi::cstr(p, err_out); }
@@ -196,14 +208,14 @@ fn sqlite_exec_raw(db_h: u64, sql: const u8[:], err_out: u8[>..]&) -> i32 {
 }
 
 fn sqlite_prepare_fast(db_h: u64, sql: const u8[:]) -> u64 {
-    if db_h == 0 || db_h > 64 || sql.len == 0 { return 0; }
+    if db_h == 0 || db_h > 256 || sql.len == 0 { return 0; }
     let idx = (db_h - 1) as i64;
     if !g_orm_pool[idx].active { return 0; }
     let raw = g_orm_pool[idx].raw_db;
     let can_cache = sql.len <= 511;
     if can_cache {
         let h = sql_fnv1a(sql);
-        for i in 32 {
+        for i in 64 {
             if !g_orm_pool[idx].cache[i].in_use &&
                g_orm_pool[idx].cache[i].stmt != 0 &&
                g_orm_pool[idx].cache[i].hash == h &&
@@ -226,7 +238,7 @@ fn sqlite_prepare_fast(db_h: u64, sql: const u8[:]) -> u64 {
     if can_cache {
         var evict: i64 = -1;
         var oldest: u64 = 0xFFFFFFFFFFFFFFFF;
-        for i in 32 {
+        for i in 64 {
             if g_orm_pool[idx].cache[i].stmt == 0 {
                 evict = i;
                 break;
@@ -339,9 +351,9 @@ fn sqlite_finalize(stmt: u64) {
     if stmt == 0 { return; }
     let raw = raw_sqlite3_db_handle(stmt);
     if raw != 0 {
-        for d in 64 {
+        for d in 256 {
             if g_orm_pool[d].active && g_orm_pool[d].raw_db == raw {
-                for i in 32 {
+                for i in 64 {
                     if g_orm_pool[d].cache[i].stmt == stmt {
                         let _ = raw_sqlite3_reset(stmt);
                         let _ = raw_sqlite3_clear_bindings(stmt);
@@ -363,12 +375,12 @@ fn sqlite_changes(db_h: u64) -> i64 {
 }
 
 fn sqlite_cache_hits(db_h: u64) -> i64 {
-    if db_h == 0 || db_h > 64 { return 0; }
+    if db_h == 0 || db_h > 256 { return 0; }
     return g_orm_pool[(db_h - 1) as i64].hits;
 }
 
 fn sqlite_cache_misses(db_h: u64) -> i64 {
-    if db_h == 0 || db_h > 64 { return 0; }
+    if db_h == 0 || db_h > 256 { return 0; }
     return g_orm_pool[(db_h - 1) as i64].misses;
 }
 
@@ -705,6 +717,41 @@ fn db_begin(db: const Db&) -> kboot_ddd::DomainError { return db_exec(db, "BEGIN
 fn db_commit(db: const Db&) -> kboot_ddd::DomainError { return db_exec(db, "COMMIT;"); }
 fn db_rollback(db: const Db&) -> kboot_ddd::DomainError { return db_exec(db, "ROLLBACK;"); }
 
+// Enterprise SQL identifier validator (strict [A-Za-z_][A-Za-z0-9_]*, blocks SQL injection in DDL/Savepoints).
+fn is_safe_sql_ident(name: const u8[:]) -> bool {
+    if name.len == 0 || name.len > 63 { return false; }
+    let c0 = name[0];
+    let ok0 = (c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_';
+    if !ok0 { return false; }
+    for c in name {
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+        if !ok { return false; }
+    }
+    return true;
+}
+
+// Nested ACID transactions via SQLite Savepoints.
+fn db_savepoint(db: const Db&, name: const u8[:]) -> kboot_ddd::DomainError {
+    if !is_safe_sql_ident(name) { return kboot_ddd::err_validation("savepoint", "invalid SQL savepoint identifier"); }
+    var sql: u8[>..] = [];
+    format(sql, "SAVEPOINT ", name, ";");
+    return db_exec(db, sql[..]);
+}
+
+fn db_release_savepoint(db: const Db&, name: const u8[:]) -> kboot_ddd::DomainError {
+    if !is_safe_sql_ident(name) { return kboot_ddd::err_validation("savepoint", "invalid SQL savepoint identifier"); }
+    var sql: u8[>..] = [];
+    format(sql, "RELEASE SAVEPOINT ", name, ";");
+    return db_exec(db, sql[..]);
+}
+
+fn db_rollback_to(db: const Db&, name: const u8[:]) -> kboot_ddd::DomainError {
+    if !is_safe_sql_ident(name) { return kboot_ddd::err_validation("savepoint", "invalid SQL savepoint identifier"); }
+    var sql: u8[>..] = [];
+    format(sql, "ROLLBACK TO SAVEPOINT ", name, ";");
+    return db_exec(db, sql[..]);
+}
+
 fn stmt_text(stmt: u64, col: i32, out: u8[>..]&) {
     let _ = sqlite_col_text(stmt, col, out);
 }
@@ -714,7 +761,7 @@ fn row_to_json(stmt: u64, out: u8[>..]&) {
     sqlite_row_json(stmt, out);
 }
 
-// Step and serialize all remaining rows from `stmt` as a JSON array in a single native C FFI call.
+// Step and serialize all remaining rows from `stmt` as a JSON array in Pure K via direct extern sqlite3.
 fn rows_to_json(stmt: u64, out: u8[>..]&) -> i64 {
     return sqlite_rows_json(stmt, out);
 }
@@ -800,7 +847,7 @@ fn create_table_sql<T>(out: u8[>..]&) {
 }
 
 // ---------------------------------------------------------------------------
-// Fluent Parameterized Query Builder (Eloquent-style)
+// Fluent Parameterized Query Builder
 // ---------------------------------------------------------------------------
 
 struct WhereClause {
@@ -1011,7 +1058,7 @@ fn qb_delete(db: const Db&, qb: const QueryBuilder&) -> i64, kboot_ddd::DomainEr
     return sqlite_changes(db.handle), kboot_ddd::ok_err();
 }
 
-// Laravel-style paginator: emits `{"data":[...],"meta":{"total":T,"page":P,"per_page":K,"last_page":L}}`.
+// Structured paginator: emits `{"data":[...],"meta":{"total":T,"page":P,"per_page":K,"last_page":L}}`.
 fn qb_paginate_json(db: const Db&, qb: QueryBuilder&, page: i64, per_page: i64,
                     json_out: u8[>..]&) -> i64, kboot_ddd::DomainError {
     let p = if page < 1 { 1 } else { page };
@@ -1098,6 +1145,47 @@ fn run_migration(db: const Db&, version: const u8[:], name: const u8[:], sql: co
     let ec = db_commit(db);
     if kboot_ddd::is_err(ec) { return false, ec; }
     return true, kboot_ddd::ok_err();
+}
+
+// Enterprise drift-protected migration runner: verifies checksum of already-applied migrations.
+fn run_migration_checked(db: const Db&, version: const u8[:], name: const u8[:],
+                         sql: const u8[:], checksum: const u8[:]) -> bool, kboot_ddd::DomainError {
+    let e0 = init_framework_tables(db);
+    if kboot_ddd::is_err(e0) { return false, e0; }
+    let e_tbl = db_exec(db, """
+        CREATE TABLE IF NOT EXISTS _kboot_migration_checksums (
+            version TEXT PRIMARY KEY,
+            checksum TEXT NOT NULL
+        );
+        """);
+    if kboot_ddd::is_err(e_tbl) { return false, e_tbl; }
+
+    if migration_applied(db, version) {
+        let sel, es = db_prepare(db, "SELECT checksum FROM _kboot_migration_checksums WHERE version = ? LIMIT 1");
+        if !kboot_ddd::is_err(es) {
+            defer sqlite_finalize(sel);
+            let _ = sqlite_bind_text(sel, 1, version);
+            if sqlite_step(sel) == SQLITE_ROW {
+                var recorded: u8[>..] = [];
+                let _ = sqlite_col_text(sel, 0, recorded);
+                if recorded[..] != checksum {
+                    return false, kboot_ddd::err_invariant("migration_checksum_drift",
+                        "applied migration checksum changed; refuse to boot with drifted schema");
+                }
+            }
+        }
+        return false, kboot_ddd::ok_err();
+    }
+    let applied, em = run_migration(db, version, name, sql);
+    if kboot_ddd::is_err(em) { return false, em; }
+    let ins, ei = db_prepare(db,
+        "INSERT OR REPLACE INTO _kboot_migration_checksums (version, checksum) VALUES (?, ?)");
+    if kboot_ddd::is_err(ei) { return applied, ei; }
+    let _ = sqlite_bind_text(ins, 1, version);
+    let _ = sqlite_bind_text(ins, 2, checksum);
+    let _ = sqlite_step(ins);
+    sqlite_finalize(ins);
+    return applied, kboot_ddd::ok_err();
 }
 
 // Roll back an applied versioned migration atomically using `down_sql`. Returns true if rolled back.
@@ -1759,7 +1847,7 @@ fn db_transaction<Op>(db: const Db&) -> kboot_ddd::DomainError {
 }
 
 // ---------------------------------------------------------------------------
-// Durable TTL Cache Store & Atomic Lease-Fenced Distributed Locks (Laravel Cache + Lock)
+// Durable TTL Cache Store & Atomic Lease-Fenced Distributed Locks
 // Formally verified by `specs/tla/DistributedLock.tla`.
 // ---------------------------------------------------------------------------
 

@@ -26,7 +26,7 @@ fn main() {
     assert(find(ddl, "id TEXT PRIMARY KEY") >= 0);
     assert(find(ddl, "slug TEXT UNIQUE NOT NULL") >= 0);
 
-    // 2. Open real in-memory SQLite3 via native C FFI
+    // 2. Open real in-memory SQLite3 via direct extern sqlite3 binding
     var db, eopen = kboot_orm::db_open_sqlite(":memory:");
     assert(!kboot_ddd::is_err(eopen));
     defer kboot_orm::db_close(db);
@@ -99,6 +99,28 @@ fn main() {
         assert(!kboot_ddd::is_err(etmp));
         kboot_orm::db_close(tmp_db);
     }
+
+    // 8. Enterprise Savepoints, SQL Identifier Guard, & Drift-Checked Migrations
+    assert(kboot_orm::is_safe_sql_ident("sp_order_1"));
+    assert(!kboot_orm::is_safe_sql_ident("sp; DROP TABLE workspaces;--"));
+    assert(!kboot_ddd::is_err(kboot_orm::db_begin(db)));
+    assert(!kboot_ddd::is_err(kboot_orm::db_savepoint(db, "sp_inner")));
+    assert(!kboot_ddd::is_err(kboot_orm::db_exec(db, "INSERT INTO workspaces (id, slug, name, version) VALUES ('ws_tmp', 'tmp', 'Tmp', 1)")));
+    assert(!kboot_ddd::is_err(kboot_orm::db_rollback_to(db, "sp_inner")));
+    assert(!kboot_ddd::is_err(kboot_orm::db_release_savepoint(db, "sp_inner")));
+    assert(!kboot_ddd::is_err(kboot_orm::db_commit(db)));
+    var chk_qb = kboot_orm::QueryBuilder { .. };
+    kboot_orm::qb_from(chk_qb, "workspaces");
+    kboot_orm::qb_where(chk_qb, "id", "=", "ws_tmp");
+    let tmp_cnt, _ = kboot_orm::qb_count(db, chk_qb);
+    assert(tmp_cnt == 0);
+
+    let m_ok, em1 = kboot_orm::run_migration_checked(db, "099_ga", "ga_audit", "CREATE TABLE ga_audit (id TEXT PRIMARY KEY);", "sha256:aaa");
+    assert(m_ok && !kboot_ddd::is_err(em1));
+    let m_same, em2 = kboot_orm::run_migration_checked(db, "099_ga", "ga_audit", "CREATE TABLE ga_audit (id TEXT PRIMARY KEY);", "sha256:aaa");
+    assert(!m_same && !kboot_ddd::is_err(em2));
+    let _, em_drift = kboot_orm::run_migration_checked(db, "099_ga", "ga_audit", "CREATE TABLE ga_audit (id TEXT PRIMARY KEY);", "sha256:TAMPERED");
+    assert(kboot_ddd::is_err(em_drift));
 
     print("kboot_orm tests passed");
 }
