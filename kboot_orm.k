@@ -1032,3 +1032,343 @@ fn models_manifest_json(out: u8[>..]&) {
     }
     out.push(']');
 }
+
+// ---------------------------------------------------------------------------
+// Typed Model Hydration, Update, Count & Automatic Transactions (v0.5.0)
+// ---------------------------------------------------------------------------
+
+fn stmt_read_val(stmt: u64, col: i32, target: i64&) { target = sqlite_col_int(stmt, col); }
+fn stmt_read_val(stmt: u64, col: i32, target: i32&) { target = sqlite_col_int(stmt, col) as! i32; }
+fn stmt_read_val(stmt: u64, col: i32, target: u64&) { target = sqlite_col_int(stmt, col) as! u64; }
+fn stmt_read_val(stmt: u64, col: i32, target: u32&) { target = sqlite_col_int(stmt, col) as! u32; }
+fn stmt_read_val(stmt: u64, col: i32, target: bool&) { target = sqlite_col_int(stmt, col) != 0; }
+fn stmt_read_val(stmt: u64, col: i32, target: f64&) { target = sqlite_col_real(stmt, col); }
+fn stmt_read_val(stmt: u64, col: i32, target: f32&) { target = sqlite_col_real(stmt, col) as f32; }
+fn stmt_read_val(stmt: u64, col: i32, target: u8[>..]&) {
+    target.clear();
+    stmt_text(stmt, col, target);
+}
+fn stmt_read_val<S>(stmt: u64, col: i32, target: S&) {
+    var tmp: u8[>..] = [];
+    stmt_text(stmt, col, tmp);
+    target.clear();
+    let lim = if target.cap > 0 && tmp.len > target.cap { target.cap } else { tmp.len };
+    target.append(tmp[..lim]);
+}
+
+// Hydrate a `@Table` row directly into a strongly-typed K struct `target` by `@PrimaryKey`.
+fn find_by_id<T>(db: const Db&, id: const u8[:], target: T&) -> bool, kboot_ddd::DomainError {
+    let tbl = decorator_metadata<Table, T>();
+    var pk: u8[>..] = [];
+    if !model_pk_col<T>(pk) {
+        return false, kboot_ddd::err_invariant("no_primary_key", "model has no @PrimaryKey field");
+    }
+    var sql: u8[>..] = [];
+    sql.append("SELECT ");
+    var cols: i64 = 0;
+    const for <FN, FA, CM> in decorated<Column, T> {
+        if cols > 0 { sql.append(", "); }
+        sql.append(CM.name);
+        cols += 1;
+    }
+    if cols == 0 {
+        return false, kboot_ddd::err_invariant("no_columns", "model has no @Column fields");
+    }
+    format(sql, " FROM ", tbl.name, " WHERE ", pk[..], " = ? LIMIT 1");
+    let stmt, err = db_prepare(db, sql[..]);
+    if kboot_ddd::is_err(err) { return false, err; }
+    defer sqlite_finalize(stmt);
+    let _ = sqlite_bind_text(stmt, 1, id);
+    if sqlite_step(stmt) != SQLITE_ROW {
+        return false, kboot_ddd::ok_err();
+    }
+    var cidx: i32 = 0;
+    const for <FN, FA, CM> in decorated<Column, T> {
+        stmt_read_val(stmt, cidx, target.FA);
+        cidx += 1;
+    }
+    return true, kboot_ddd::ok_err();
+}
+
+// Update all non-primary-key `@Column` fields of a `@Table` struct by its `@PrimaryKey`.
+fn update_model<T>(db: const Db&, model: T) -> bool, kboot_ddd::DomainError {
+    let tbl = decorator_metadata<Table, T>();
+    var pk: u8[>..] = [];
+    if !model_pk_col<T>(pk) {
+        return false, kboot_ddd::err_invariant("no_primary_key", "model has no @PrimaryKey field");
+    }
+    var sql: u8[>..] = [];
+    format(sql, "UPDATE ", tbl.name, " SET ");
+    var set_cols: i64 = 0;
+    const for <FN, FA, CM> in decorated<Column, T> {
+        if !is_pk_field<T>(FN) {
+            if set_cols > 0 { sql.append(", "); }
+            format(sql, CM.name, " = ?");
+            set_cols += 1;
+        }
+    }
+    if set_cols == 0 {
+        return false, kboot_ddd::err_invariant("no_updatable_columns", "model has no non-PK columns");
+    }
+    format(sql, " WHERE ", pk[..], " = ?");
+    let stmt, err = db_prepare(db, sql[..]);
+    if kboot_ddd::is_err(err) { return false, err; }
+    var bidx: i32 = 1;
+    const for <FN, FA, CM> in decorated<Column, T> {
+        if !is_pk_field<T>(FN) {
+            stmt_bind_val(stmt, bidx, model.FA);
+            bidx += 1;
+        }
+    }
+    const for <PN, PA, PM> in decorated<PrimaryKey, T> {
+        stmt_bind_val(stmt, bidx, model.PA);
+    }
+    let rc = sqlite_step(stmt);
+    sqlite_finalize(stmt);
+    if rc != SQLITE_DONE {
+        return false, kboot_ddd::err_infra("model_update_failed", "update statement failed");
+    }
+    return sqlite_changes(db.handle) > 0, kboot_ddd::ok_err();
+}
+
+fn count_models<T>(db: const Db&) -> i64, kboot_ddd::DomainError {
+    let tbl = decorator_metadata<Table, T>();
+    var qb = QueryBuilder { .. };
+    qb_from(qb, tbl.name);
+    return qb_count(db, qb);
+}
+
+// Execute `Op` inside a BEGIN IMMEDIATE transaction: auto-commits on ok, auto-rolls back on error.
+fn db_transaction<Op>(db: const Db&) -> kboot_ddd::DomainError {
+    let eb = db_begin(db);
+    if kboot_ddd::is_err(eb) { return eb; }
+    let err = Op();
+    if kboot_ddd::is_err(err) {
+        let _ = db_rollback(db);
+        return err;
+    }
+    return db_commit(db);
+}
+
+// ---------------------------------------------------------------------------
+// Durable TTL Cache Store & Atomic Lease-Fenced Distributed Locks (Laravel Cache + Lock)
+// Formally verified by `specs/tla/DistributedLock.tla`.
+// ---------------------------------------------------------------------------
+
+fn init_cache_and_lock_tables(db: const Db&) -> kboot_ddd::DomainError {
+    return db_exec(db, """
+        CREATE TABLE IF NOT EXISTS _kboot_cache (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL,
+            expires_at_ms INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_kboot_cache_exp ON _kboot_cache(expires_at_ms);
+
+        CREATE TABLE IF NOT EXISTS _kboot_locks (
+            name TEXT PRIMARY KEY,
+            owner_token TEXT NOT NULL,
+            lease_epoch INTEGER NOT NULL DEFAULT 1,
+            expires_at_ms INTEGER NOT NULL
+        );
+        """);
+}
+
+fn cache_put(db: const Db&, key: const u8[:], value: const u8[:], ttl_ms: i64, now_ms: i64) -> kboot_ddd::DomainError {
+    let exp = if ttl_ms > 0 { now_ms + ttl_ms } else { 0 };
+    let stmt, err = db_prepare(db, """
+        INSERT INTO _kboot_cache (key, value, expires_at_ms) VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires_at_ms = excluded.expires_at_ms
+        """);
+    if kboot_ddd::is_err(err) { return err; }
+    defer sqlite_finalize(stmt);
+    let _ = sqlite_bind_text(stmt, 1, key);
+    let _ = sqlite_bind_text(stmt, 2, value);
+    let _ = sqlite_bind_int(stmt, 3, exp);
+    let _ = sqlite_step(stmt);
+    return kboot_ddd::ok_err();
+}
+
+fn cache_get(db: const Db&, key: const u8[:], now_ms: i64, out: u8[>..]&) -> bool {
+    let stmt, err = db_prepare(db,
+        "SELECT value FROM _kboot_cache WHERE key = ? AND (expires_at_ms = 0 OR expires_at_ms > ?) LIMIT 1");
+    if kboot_ddd::is_err(err) { return false; }
+    defer sqlite_finalize(stmt);
+    let _ = sqlite_bind_text(stmt, 1, key);
+    let _ = sqlite_bind_int(stmt, 2, now_ms);
+    if sqlite_step(stmt) == SQLITE_ROW {
+        stmt_text(stmt, 0, out);
+        return true;
+    }
+    return false;
+}
+
+fn cache_forget(db: const Db&, key: const u8[:]) -> bool {
+    let stmt, err = db_prepare(db, "DELETE FROM _kboot_cache WHERE key = ?");
+    if kboot_ddd::is_err(err) { return false; }
+    let _ = sqlite_bind_text(stmt, 1, key);
+    let _ = sqlite_step(stmt);
+    sqlite_finalize(stmt);
+    return sqlite_changes(db.handle) > 0;
+}
+
+fn cache_prune_expired(db: const Db&, now_ms: i64) -> i64 {
+    let stmt, err = db_prepare(db, "DELETE FROM _kboot_cache WHERE expires_at_ms > 0 AND expires_at_ms <= ?");
+    if kboot_ddd::is_err(err) { return 0; }
+    let _ = sqlite_bind_int(stmt, 1, now_ms);
+    let _ = sqlite_step(stmt);
+    sqlite_finalize(stmt);
+    return sqlite_changes(db.handle);
+}
+
+fn cache_increment(db: const Db&, key: const u8[:], delta: i64, ttl_ms: i64, now_ms: i64) -> i64, kboot_ddd::DomainError {
+    let eb = db_begin(db);
+    if kboot_ddd::is_err(eb) { return 0, eb; }
+    var cur_s: u8[>..] = [];
+    var cur_val: i64 = 0;
+    if cache_get(db, key, now_ms, cur_s) {
+        let parsed, ok = parse_int(trim(cur_s[..]), 10);
+        if ok { cur_val = parsed; }
+    }
+    let next_val = cur_val + delta;
+    var next_s: u8[>..] = [];
+    format(next_s, next_val);
+    let ep = cache_put(db, key, next_s[..], ttl_ms, now_ms);
+    if kboot_ddd::is_err(ep) {
+        let _ = db_rollback(db);
+        return 0, ep;
+    }
+    let ec = db_commit(db);
+    if kboot_ddd::is_err(ec) { return 0, ec; }
+    return next_val, kboot_ddd::ok_err();
+}
+
+struct DistributedLock {
+    name: u8[..127] = "",
+    owner_token: u8[..63] = "",
+    lease_epoch: i64 = 0,
+    expires_at_ms: i64 = 0,
+}
+
+// Atomically acquire a named lock with TTL lease and monotonic fencing `lease_epoch`.
+// Only succeeds if lock is absent OR its previous lease expired (`expires_at_ms <= now_ms`).
+fn lock_acquire(db: const Db&, name: const u8[:], ttl_ms: i64, now_ms: i64,
+                lock_out: DistributedLock&) -> bool, kboot_ddd::DomainError {
+    if ttl_ms <= 0 {
+        return false, kboot_ddd::err_validation("ttl_ms", "lock TTL must be positive");
+    }
+    let eb = db_begin(db);
+    if kboot_ddd::is_err(eb) { return false, eb; }
+
+    let tok = kboot_ddd::entity_id_new("lck");
+    let exp = now_ms + ttl_ms;
+    var epoch: i64 = 1;
+
+    let sel, es = db_prepare(db, "SELECT lease_epoch, expires_at_ms FROM _kboot_locks WHERE name = ? LIMIT 1");
+    if kboot_ddd::is_err(es) { let _ = db_rollback(db); return false, es; }
+    let _ = sqlite_bind_text(sel, 1, name);
+    let exists = sqlite_step(sel) == SQLITE_ROW;
+    var cur_epoch: i64 = 0;
+    var cur_exp: i64 = 0;
+    if exists {
+        cur_epoch = sqlite_col_int(sel, 0);
+        cur_exp = sqlite_col_int(sel, 1);
+    }
+    sqlite_finalize(sel);
+
+    if !exists {
+        let ins, ei = db_prepare(db,
+            "INSERT INTO _kboot_locks (name, owner_token, lease_epoch, expires_at_ms) VALUES (?, ?, 1, ?)");
+        if kboot_ddd::is_err(ei) { let _ = db_rollback(db); return false, ei; }
+        let _ = sqlite_bind_text(ins, 1, name);
+        let _ = sqlite_bind_text(ins, 2, tok.raw[..]);
+        let _ = sqlite_bind_int(ins, 3, exp);
+        let rc = sqlite_step(ins);
+        sqlite_finalize(ins);
+        if rc != SQLITE_DONE { let _ = db_rollback(db); return false, kboot_ddd::ok_err(); }
+    } else if cur_exp <= now_ms {
+        epoch = cur_epoch + 1;
+        let upd, eu = db_prepare(db, """
+            UPDATE _kboot_locks
+            SET owner_token = ?, lease_epoch = ?, expires_at_ms = ?
+            WHERE name = ? AND lease_epoch = ? AND expires_at_ms <= ?
+            """);
+        if kboot_ddd::is_err(eu) { let _ = db_rollback(db); return false, eu; }
+        let _ = sqlite_bind_text(upd, 1, tok.raw[..]);
+        let _ = sqlite_bind_int(upd, 2, epoch);
+        let _ = sqlite_bind_int(upd, 3, exp);
+        let _ = sqlite_bind_text(upd, 4, name);
+        let _ = sqlite_bind_int(upd, 5, cur_epoch);
+        let _ = sqlite_bind_int(upd, 6, now_ms);
+        let _ = sqlite_step(upd);
+        sqlite_finalize(upd);
+        if sqlite_changes(db.handle) == 0 {
+            let _ = db_rollback(db);
+            return false, kboot_ddd::ok_err();
+        }
+    } else {
+        let _ = db_rollback(db);
+        return false, kboot_ddd::ok_err();
+    }
+
+    let ec = db_commit(db);
+    if kboot_ddd::is_err(ec) { return false, ec; }
+    lock_out = DistributedLock {
+        name: kboot_ddd::clip(name, 127),
+        owner_token: tok.raw,
+        lease_epoch: epoch,
+        expires_at_ms: exp,
+    };
+    return true, kboot_ddd::ok_err();
+}
+
+// Renew an active lock lease (fenced by owner_token + lease_epoch + unexpired check).
+fn lock_renew(db: const Db&, lock: DistributedLock&, ttl_ms: i64, now_ms: i64) -> bool, kboot_ddd::DomainError {
+    if ttl_ms <= 0 {
+        return false, kboot_ddd::err_validation("ttl_ms", "lock TTL must be positive");
+    }
+    let new_exp = now_ms + ttl_ms;
+    let upd, eu = db_prepare(db, """
+        UPDATE _kboot_locks
+        SET expires_at_ms = ?
+        WHERE name = ? AND owner_token = ? AND lease_epoch = ? AND expires_at_ms > ?
+        """);
+    if kboot_ddd::is_err(eu) { return false, eu; }
+    let _ = sqlite_bind_int(upd, 1, new_exp);
+    let _ = sqlite_bind_text(upd, 2, lock.name[..]);
+    let _ = sqlite_bind_text(upd, 3, lock.owner_token[..]);
+    let _ = sqlite_bind_int(upd, 4, lock.lease_epoch);
+    let _ = sqlite_bind_int(upd, 5, now_ms);
+    let _ = sqlite_step(upd);
+    sqlite_finalize(upd);
+    if sqlite_changes(db.handle) > 0 {
+        lock.expires_at_ms = new_exp;
+        return true, kboot_ddd::ok_err();
+    }
+    return false, kboot_ddd::ok_err();
+}
+
+// Release a lock ONLY if still owned by this exact (owner_token, lease_epoch).
+fn lock_release(db: const Db&, lock: const DistributedLock&) -> bool, kboot_ddd::DomainError {
+    let del, ed = db_prepare(db,
+        "DELETE FROM _kboot_locks WHERE name = ? AND owner_token = ? AND lease_epoch = ?");
+    if kboot_ddd::is_err(ed) { return false, ed; }
+    let _ = sqlite_bind_text(del, 1, lock.name[..]);
+    let _ = sqlite_bind_text(del, 2, lock.owner_token[..]);
+    let _ = sqlite_bind_int(del, 3, lock.lease_epoch);
+    let _ = sqlite_step(del);
+    sqlite_finalize(del);
+    return sqlite_changes(db.handle) > 0, kboot_ddd::ok_err();
+}
+
+// Verify whether a holder still owns an active, unexpired lease at `now_ms`.
+fn lock_fence_check(db: const Db&, lock: const DistributedLock&, now_ms: i64) -> bool {
+    let sel, es = db_prepare(db,
+        "SELECT 1 FROM _kboot_locks WHERE name = ? AND owner_token = ? AND lease_epoch = ? AND expires_at_ms > ? LIMIT 1");
+    if kboot_ddd::is_err(es) { return false; }
+    defer sqlite_finalize(sel);
+    let _ = sqlite_bind_text(sel, 1, lock.name[..]);
+    let _ = sqlite_bind_text(sel, 2, lock.owner_token[..]);
+    let _ = sqlite_bind_int(sel, 3, lock.lease_epoch);
+    let _ = sqlite_bind_int(sel, 4, now_ms);
+    return sqlite_step(sel) == SQLITE_ROW;
+}
