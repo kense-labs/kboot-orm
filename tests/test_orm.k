@@ -87,5 +87,18 @@ fn main() {
     kboot_orm::pg_build_query("SELECT 1;", pg_q);
     assert(pg_q[0] == 'Q');
 
+    // 7. Pure-K Prepared Statement LRU Cache & Connection Pool Recycling (80 > 64 slots)
+    var qj: u8[>..] = [];
+    let hits_before = kboot_orm::db_cache_hits(db);
+    assert(kboot_orm::db_query_row_json_i64(db, "SELECT id, slug FROM workspaces WHERE 1 = ? LIMIT 1", 1, qj));
+    qj.clear();
+    assert(kboot_orm::db_query_row_json_i64(db, "SELECT id, slug FROM workspaces WHERE 1 = ? LIMIT 1", 1, qj));
+    assert(kboot_orm::db_cache_hits(db) > hits_before);
+    for ci in 80 {
+        var tmp_db, etmp = kboot_orm::db_open_sqlite(":memory:");
+        assert(!kboot_ddd::is_err(etmp));
+        kboot_orm::db_close(tmp_db);
+    }
+
     print("kboot_orm tests passed");
 }

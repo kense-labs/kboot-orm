@@ -1,2 +1,1 @@
-c_sources = ["native/kboot_sqlite.c"];
-c_libs = ["sqlite3"];
+dylibs_linux = ["sqlite3=libsqlite3.so.0"];
