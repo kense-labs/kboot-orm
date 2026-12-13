@@ -1348,15 +1348,17 @@ fn lock_renew(db: const Db&, lock: DistributedLock&, ttl_ms: i64, now_ms: i64) -
 }
 
 // Release a lock ONLY if still owned by this exact (owner_token, lease_epoch).
+// Preserves the lock row and `lease_epoch` (setting `expires_at_ms = 0`, `owner_token = ''`)
+// so subsequent acquisitions strictly advance the Kleppmann fencing epoch (`epoch + 1`).
 fn lock_release(db: const Db&, lock: const DistributedLock&) -> bool, kboot_ddd::DomainError {
-    let del, ed = db_prepare(db,
-        "DELETE FROM _kboot_locks WHERE name = ? AND owner_token = ? AND lease_epoch = ?");
+    let upd, ed = db_prepare(db,
+        "UPDATE _kboot_locks SET owner_token = '', expires_at_ms = 0 WHERE name = ? AND owner_token = ? AND lease_epoch = ?");
     if kboot_ddd::is_err(ed) { return false, ed; }
-    let _ = sqlite_bind_text(del, 1, lock.name[..]);
-    let _ = sqlite_bind_text(del, 2, lock.owner_token[..]);
-    let _ = sqlite_bind_int(del, 3, lock.lease_epoch);
-    let _ = sqlite_step(del);
-    sqlite_finalize(del);
+    let _ = sqlite_bind_text(upd, 1, lock.name[..]);
+    let _ = sqlite_bind_text(upd, 2, lock.owner_token[..]);
+    let _ = sqlite_bind_int(upd, 3, lock.lease_epoch);
+    let _ = sqlite_step(upd);
+    sqlite_finalize(upd);
     return sqlite_changes(db.handle) > 0, kboot_ddd::ok_err();
 }
 
