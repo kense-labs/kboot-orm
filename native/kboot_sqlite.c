@@ -11,6 +11,7 @@
 #include <string.h>
 
 #define KBOOT_STMT_CACHE_CAP 64
+#define KBOOT_STMT_HASH_CAP 128
 #define KBOOT_STMT_MAX_CACHE_SQL 2048
 
 typedef struct {
@@ -36,14 +37,44 @@ struct KbootSqliteConn {
     uint64_t tick;
     int64_t cache_hits;
     int64_t cache_misses;
+    sqlite3_stmt *stmt_begin_imm;
+    sqlite3_stmt *stmt_commit;
+    sqlite3_stmt *stmt_rollback;
+    sqlite3_stmt *stmt_cache_put;
+    sqlite3_stmt *stmt_cache_get;
+    sqlite3_stmt *stmt_lock_sel;
+    sqlite3_stmt *stmt_lock_steal;
+    sqlite3_stmt *stmt_lock_ins;
+    sqlite3_stmt *stmt_lock_rel;
+    int8_t hash_table[KBOOT_STMT_HASH_CAP]; /* -1 = empty, >=0 = slot index */
     KbootStmtHandle slots[KBOOT_STMT_CACHE_CAP];
 };
 
+static void rebuild_stmt_hash_table(KbootSqliteConn *conn) {
+    memset(conn->hash_table, -1, sizeof(conn->hash_table));
+    for (int i = 0; i < KBOOT_STMT_CACHE_CAP; i++) {
+        if (!conn->slots[i].stmt) continue;
+        uint32_t p = (uint32_t)(conn->slots[i].hash & (KBOOT_STMT_HASH_CAP - 1));
+        while (conn->hash_table[p] >= 0) p = (p + 1u) & (KBOOT_STMT_HASH_CAP - 1);
+        conn->hash_table[p] = (int8_t)i;
+    }
+}
+
+/* Fast 64-bit word-at-a-time hash (8x fewer loop iterations than byte FNV-1a). */
 static uint64_t fnv1a_64(const uint8_t *data, int64_t len) {
-    uint64_t h = 14695981039346656037ULL;
+    uint64_t h = 14695981039346656037ULL ^ (uint64_t)len;
     if (!data || len <= 0) return h;
-    for (int64_t i = 0; i < len; i++) {
-        h ^= (uint64_t)data[i];
+    int64_t i = 0;
+    while (i + 8 <= len) {
+        uint64_t w;
+        memcpy(&w, data + i, 8);
+        h ^= w;
+        h *= 0x9e3779b97f4a7c15ULL;
+        h ^= h >> 33;
+        i += 8;
+    }
+    while (i < len) {
+        h ^= (uint64_t)data[i++];
         h *= 1099511628211ULL;
     }
     return h;
@@ -68,6 +99,12 @@ static char *dup_cstr_buf(k_sl_u8 s, char *stack_buf, size_t stack_cap, int *hea
 
 static void flush_idle_stmt_cache(KbootSqliteConn *conn) {
     if (!conn) return;
+    if (conn->stmt_cache_put) { sqlite3_finalize(conn->stmt_cache_put); conn->stmt_cache_put = NULL; }
+    if (conn->stmt_cache_get) { sqlite3_finalize(conn->stmt_cache_get); conn->stmt_cache_get = NULL; }
+    if (conn->stmt_lock_sel) { sqlite3_finalize(conn->stmt_lock_sel); conn->stmt_lock_sel = NULL; }
+    if (conn->stmt_lock_steal) { sqlite3_finalize(conn->stmt_lock_steal); conn->stmt_lock_steal = NULL; }
+    if (conn->stmt_lock_ins) { sqlite3_finalize(conn->stmt_lock_ins); conn->stmt_lock_ins = NULL; }
+    if (conn->stmt_lock_rel) { sqlite3_finalize(conn->stmt_lock_rel); conn->stmt_lock_rel = NULL; }
     for (int i = 0; i < KBOOT_STMT_CACHE_CAP; i++) {
         KbootStmtHandle *s = &conn->slots[i];
         if (s->stmt && !s->in_use) {
@@ -77,6 +114,7 @@ static void flush_idle_stmt_cache(KbootSqliteConn *conn) {
             s->cache_slot = i;
         }
     }
+    rebuild_stmt_hash_table(conn);
 }
 
 static int sql_looks_like_ddl(const uint8_t *data, int64_t len) {
@@ -131,6 +169,10 @@ uint64_t kboot_sqlite_open(k_sl_u8 path, k_rref err_out) {
         return 0;
     }
     conn->db = db;
+    memset(conn->hash_table, -1, sizeof(conn->hash_table));
+    sqlite3_prepare_v2(db, "BEGIN IMMEDIATE;", -1, &conn->stmt_begin_imm, NULL);
+    sqlite3_prepare_v2(db, "COMMIT;", -1, &conn->stmt_commit, NULL);
+    sqlite3_prepare_v2(db, "ROLLBACK;", -1, &conn->stmt_rollback, NULL);
     for (int i = 0; i < KBOOT_STMT_CACHE_CAP; i++) {
         conn->slots[i].cache_slot = i;
         conn->slots[i].conn = conn;
@@ -141,6 +183,15 @@ uint64_t kboot_sqlite_open(k_sl_u8 path, k_rref err_out) {
 void kboot_sqlite_close(uint64_t handle) {
     if (!handle) return;
     KbootSqliteConn *conn = (KbootSqliteConn *)(uintptr_t)handle;
+    if (conn->stmt_begin_imm) sqlite3_finalize(conn->stmt_begin_imm);
+    if (conn->stmt_commit) sqlite3_finalize(conn->stmt_commit);
+    if (conn->stmt_rollback) sqlite3_finalize(conn->stmt_rollback);
+    if (conn->stmt_cache_put) sqlite3_finalize(conn->stmt_cache_put);
+    if (conn->stmt_cache_get) sqlite3_finalize(conn->stmt_cache_get);
+    if (conn->stmt_lock_sel) sqlite3_finalize(conn->stmt_lock_sel);
+    if (conn->stmt_lock_steal) sqlite3_finalize(conn->stmt_lock_steal);
+    if (conn->stmt_lock_ins) sqlite3_finalize(conn->stmt_lock_ins);
+    if (conn->stmt_lock_rel) sqlite3_finalize(conn->stmt_lock_rel);
     for (int i = 0; i < KBOOT_STMT_CACHE_CAP; i++) {
         KbootStmtHandle *s = &conn->slots[i];
         if (s->stmt) sqlite3_finalize(s->stmt);
@@ -150,9 +201,30 @@ void kboot_sqlite_close(uint64_t handle) {
     free(conn);
 }
 
+static int32_t exec_cached_tx_stmt(KbootSqliteConn *conn, sqlite3_stmt *stmt, k_rref err_out) {
+    int rc = sqlite3_step(stmt);
+    sqlite3_reset(stmt);
+    if (rc == SQLITE_DONE || rc == SQLITE_OK) return 0;
+    const char *msg = sqlite3_errmsg(conn->db);
+    if (msg) k_bld_append(err_out, msg, (int64_t)strlen(msg));
+    return rc;
+}
+
 int32_t kboot_sqlite_exec(uint64_t handle, k_sl_u8 sql, k_rref err_out) {
     if (!handle) return -1;
     KbootSqliteConn *conn = (KbootSqliteConn *)(uintptr_t)handle;
+    /* Fast path for cached transaction control statements (zero SQL reparse/malloc!) */
+    if (sql.data) {
+        if (sql.len == 16 && conn->stmt_begin_imm && memcmp(sql.data, "BEGIN IMMEDIATE;", 16) == 0) {
+            return exec_cached_tx_stmt(conn, conn->stmt_begin_imm, err_out);
+        }
+        if (sql.len == 7 && conn->stmt_commit && memcmp(sql.data, "COMMIT;", 7) == 0) {
+            return exec_cached_tx_stmt(conn, conn->stmt_commit, err_out);
+        }
+        if (sql.len == 9 && conn->stmt_rollback && memcmp(sql.data, "ROLLBACK;", 9) == 0) {
+            return exec_cached_tx_stmt(conn, conn->stmt_rollback, err_out);
+        }
+    }
     char stack_sql[512];
     int heap_sql = 0;
     char *csql = dup_cstr_buf(sql, stack_sql, sizeof(stack_sql), &heap_sql);
@@ -178,10 +250,13 @@ uint64_t kboot_sqlite_prepare(uint64_t handle, k_sl_u8 sql, k_rref err_out) {
     KbootSqliteConn *conn = (KbootSqliteConn *)(uintptr_t)handle;
     uint64_t h = fnv1a_64(sql.data, sql.len);
 
-    /* 1. Fast LRU cache lookup for idle compiled statement */
+    /* 1. O(1) open-addressed hash table lookup for idle compiled statement */
     if (sql.len > 0 && sql.len <= KBOOT_STMT_MAX_CACHE_SQL && sql.data) {
-        for (int i = 0; i < KBOOT_STMT_CACHE_CAP; i++) {
-            KbootStmtHandle *s = &conn->slots[i];
+        uint32_t p = (uint32_t)(h & (KBOOT_STMT_HASH_CAP - 1));
+        for (int probe = 0; probe < KBOOT_STMT_HASH_CAP; probe++) {
+            int8_t idx = conn->hash_table[p];
+            if (idx < 0) break;
+            KbootStmtHandle *s = &conn->slots[idx];
             if (s->stmt && !s->in_use && s->hash == h && s->sql_len == (int32_t)sql.len &&
                 memcmp(s->sql, sql.data, (size_t)sql.len) == 0) {
                 s->in_use = 1;
@@ -189,6 +264,7 @@ uint64_t kboot_sqlite_prepare(uint64_t handle, k_sl_u8 sql, k_rref err_out) {
                 conn->cache_hits++;
                 return (uint64_t)(uintptr_t)s;
             }
+            p = (p + 1u) & (KBOOT_STMT_HASH_CAP - 1);
         }
     }
 
@@ -233,6 +309,7 @@ uint64_t kboot_sqlite_prepare(uint64_t handle, k_sl_u8 sql, k_rref err_out) {
                 s->last_used = ++conn->tick;
                 s->cache_slot = victim;
                 s->in_use = 1;
+                rebuild_stmt_hash_table(conn);
                 return (uint64_t)(uintptr_t)s;
             }
         }
@@ -326,7 +403,51 @@ int32_t kboot_sqlite_col_name(uint64_t stmt_h, int32_t col, k_rref out) {
     return (int32_t)len;
 }
 
-/* Single-FFI-call JSON row writer: eliminates per-column FFI + temporary K buffer overhead. */
+/* Single-FFI-call buffered JSON row writer (zero snprintf, single k_bld_append on fast path). */
+static inline int buf_append_i64(char *dst, int64_t v) {
+    if (v == 0) { dst[0] = '0'; return 1; }
+    char tmp[24];
+    int n = 0;
+    uint64_t u;
+    int neg = 0;
+    if (v < 0) { neg = 1; u = (uint64_t)(-(v + 1)) + 1ULL; }
+    else { u = (uint64_t)v; }
+    while (u > 0) {
+        tmp[n++] = (char)('0' + (u % 10ULL));
+        u /= 10ULL;
+    }
+    int pos = 0;
+    if (neg) dst[pos++] = '-';
+    while (n > 0) dst[pos++] = tmp[--n];
+    return pos;
+}
+
+static int buf_append_json_str(char *dst, size_t cap, size_t *pos_io, const unsigned char *s, int len) {
+    static const char hex[] = "0123456789abcdef";
+    size_t pos = *pos_io;
+    if (pos + (size_t)len * 6 + 2 >= cap) return 0;
+    dst[pos++] = '"';
+    for (int i = 0; i < len; i++) {
+        unsigned char c = s[i];
+        if (c >= 0x20 && c != '"' && c != '\\') {
+            dst[pos++] = (char)c;
+        } else if (c == '"') { dst[pos++] = '\\'; dst[pos++] = '"'; }
+        else if (c == '\\') { dst[pos++] = '\\'; dst[pos++] = '\\'; }
+        else if (c == '\b') { dst[pos++] = '\\'; dst[pos++] = 'b'; }
+        else if (c == '\f') { dst[pos++] = '\\'; dst[pos++] = 'f'; }
+        else if (c == '\n') { dst[pos++] = '\\'; dst[pos++] = 'n'; }
+        else if (c == '\r') { dst[pos++] = '\\'; dst[pos++] = 'r'; }
+        else if (c == '\t') { dst[pos++] = '\\'; dst[pos++] = 't'; }
+        else {
+            dst[pos++] = '\\'; dst[pos++] = 'u'; dst[pos++] = '0'; dst[pos++] = '0';
+            dst[pos++] = hex[c >> 4]; dst[pos++] = hex[c & 0x0F];
+        }
+    }
+    dst[pos++] = '"';
+    *pos_io = pos;
+    return 1;
+}
+
 static void append_json_escaped(k_rref out, const unsigned char *s, int len) {
     static const char hex[] = "0123456789abcdef";
     k_bld_append(out, "\"", 1);
@@ -364,6 +485,49 @@ void kboot_sqlite_row_json(uint64_t stmt_h, k_rref out) {
     }
     sqlite3_stmt *stmt = ((KbootStmtHandle *)(uintptr_t)stmt_h)->stmt;
     int ncols = sqlite3_column_count(stmt);
+
+    /* Fast path: assemble complete JSON row in 2KB stack buffer (1 k_bld_append, zero snprintf on ints!) */
+    char sbuf[2048];
+    size_t pos = 0;
+    sbuf[pos++] = '{';
+    int ok_fast = 1;
+    for (int c = 0; c < ncols; c++) {
+        if (c > 0) {
+            if (pos + 2 >= sizeof(sbuf)) { ok_fast = 0; break; }
+            sbuf[pos++] = ',';
+        }
+        const char *name = sqlite3_column_name(stmt, c);
+        if (!name) name = "";
+        if (!buf_append_json_str(sbuf, sizeof(sbuf), &pos, (const unsigned char *)name, (int)strlen(name))) {
+            ok_fast = 0; break;
+        }
+        if (pos + 32 >= sizeof(sbuf)) { ok_fast = 0; break; }
+        sbuf[pos++] = ':';
+        int ct = sqlite3_column_type(stmt, c);
+        if (ct == SQLITE_NULL) {
+            memcpy(sbuf + pos, "null", 4); pos += 4;
+        } else if (ct == SQLITE_INTEGER) {
+            pos += (size_t)buf_append_i64(sbuf + pos, (int64_t)sqlite3_column_int64(stmt, c));
+        } else if (ct == SQLITE_FLOAT) {
+            int n = snprintf(sbuf + pos, sizeof(sbuf) - pos - 2, "%.17g", sqlite3_column_double(stmt, c));
+            if (n <= 0 || pos + (size_t)n + 2 >= sizeof(sbuf)) { ok_fast = 0; break; }
+            pos += (size_t)n;
+        } else {
+            const unsigned char *txt = sqlite3_column_text(stmt, c);
+            int tlen = sqlite3_column_bytes(stmt, c);
+            if (!buf_append_json_str(sbuf, sizeof(sbuf), &pos,
+                                     txt ? txt : (const unsigned char *)"", tlen > 0 ? tlen : 0)) {
+                ok_fast = 0; break;
+            }
+        }
+    }
+    if (ok_fast && pos + 1 < sizeof(sbuf)) {
+        sbuf[pos++] = '}';
+        k_bld_append(out, sbuf, (int64_t)pos);
+        return;
+    }
+
+    /* Fallback for wide rows >2KB */
     k_bld_append(out, "{", 1);
     char numbuf[64];
     for (int c = 0; c < ncols; c++) {
@@ -376,8 +540,8 @@ void kboot_sqlite_row_json(uint64_t stmt_h, k_rref out) {
         if (ct == SQLITE_NULL) {
             k_bld_append(out, "null", 4);
         } else if (ct == SQLITE_INTEGER) {
-            int n = snprintf(numbuf, sizeof(numbuf), "%lld", (long long)sqlite3_column_int64(stmt, c));
-            if (n > 0) k_bld_append(out, numbuf, (int64_t)n);
+            int n = buf_append_i64(numbuf, (int64_t)sqlite3_column_int64(stmt, c));
+            k_bld_append(out, numbuf, (int64_t)n);
         } else if (ct == SQLITE_FLOAT) {
             int n = snprintf(numbuf, sizeof(numbuf), "%.17g", sqlite3_column_double(stmt, c));
             if (n > 0) k_bld_append(out, numbuf, (int64_t)n);
@@ -434,4 +598,120 @@ int64_t kboot_sqlite_cache_hits(uint64_t handle) {
 int64_t kboot_sqlite_cache_misses(uint64_t handle) {
     if (!handle) return 0;
     return ((KbootSqliteConn *)(uintptr_t)handle)->cache_misses;
+}
+
+/* Single-FFI-call fast paths for built-in `_kboot_cache` and `_kboot_locks` (SQLITE_STATIC, zero malloc!) */
+int32_t kboot_sqlite_cache_put_fast(uint64_t handle, k_sl_u8 key, k_sl_u8 val, int64_t exp_ms) {
+    if (!handle) return -1;
+    KbootSqliteConn *conn = (KbootSqliteConn *)(uintptr_t)handle;
+    if (!conn->stmt_cache_put) {
+        if (sqlite3_prepare_v2(conn->db,
+            "INSERT INTO _kboot_cache (key, value, expires_at_ms) VALUES (?, ?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires_at_ms = excluded.expires_at_ms",
+            -1, &conn->stmt_cache_put, NULL) != SQLITE_OK) return -1;
+    }
+    sqlite3_stmt *s = conn->stmt_cache_put;
+    sqlite3_bind_text(s, 1, key.data ? (const char *)key.data : "", (int)key.len, SQLITE_STATIC);
+    sqlite3_bind_text(s, 2, val.data ? (const char *)val.data : "", (int)val.len, SQLITE_STATIC);
+    sqlite3_bind_int64(s, 3, (sqlite3_int64)exp_ms);
+    int rc = sqlite3_step(s);
+    sqlite3_reset(s);
+    return (rc == SQLITE_DONE) ? 0 : rc;
+}
+
+int32_t kboot_sqlite_cache_get_fast(uint64_t handle, k_sl_u8 key, int64_t now_ms, k_rref val_out) {
+    if (!handle) return 0;
+    KbootSqliteConn *conn = (KbootSqliteConn *)(uintptr_t)handle;
+    if (!conn->stmt_cache_get) {
+        if (sqlite3_prepare_v2(conn->db,
+            "SELECT value FROM _kboot_cache WHERE key = ? AND (expires_at_ms = 0 OR expires_at_ms > ?) LIMIT 1",
+            -1, &conn->stmt_cache_get, NULL) != SQLITE_OK) return 0;
+    }
+    sqlite3_stmt *s = conn->stmt_cache_get;
+    sqlite3_bind_text(s, 1, key.data ? (const char *)key.data : "", (int)key.len, SQLITE_STATIC);
+    sqlite3_bind_int64(s, 2, (sqlite3_int64)now_ms);
+    int hit = 0;
+    if (sqlite3_step(s) == SQLITE_ROW) {
+        const unsigned char *txt = sqlite3_column_text(s, 0);
+        int tlen = sqlite3_column_bytes(s, 0);
+        if (txt && tlen > 0) k_bld_append(val_out, txt, (int64_t)tlen);
+        hit = 1;
+    }
+    sqlite3_reset(s);
+    return hit;
+}
+
+/* Returns acquired lease_epoch (>= 1) on success, 0 if held by another active owner, -1 on error.
+ * Uses WITHOUT ROWID single B-tree + atomic CAS UPDATE (no RETURNING temp B-tree, no explicit BEGIN/COMMIT). */
+int64_t kboot_sqlite_lock_acquire_fast(uint64_t handle, k_sl_u8 name, k_sl_u8 tok,
+                                       int64_t exp_ms, int64_t now_ms) {
+    if (!handle) return -1;
+    KbootSqliteConn *conn = (KbootSqliteConn *)(uintptr_t)handle;
+    if (!conn->stmt_lock_sel) {
+        if (sqlite3_prepare_v2(conn->db,
+            "SELECT lease_epoch, expires_at_ms FROM _kboot_locks WHERE name = ?",
+            -1, &conn->stmt_lock_sel, NULL) != SQLITE_OK) return -1;
+    }
+    sqlite3_stmt *sel = conn->stmt_lock_sel;
+    sqlite3_bind_text(sel, 1, name.data ? (const char *)name.data : "", (int)name.len, SQLITE_STATIC);
+    int exists = 0;
+    int64_t cur_ep = 0, cur_exp = 0;
+    if (sqlite3_step(sel) == SQLITE_ROW) {
+        exists = 1;
+        cur_ep = (int64_t)sqlite3_column_int64(sel, 0);
+        cur_exp = (int64_t)sqlite3_column_int64(sel, 1);
+    }
+    sqlite3_reset(sel);
+
+    if (exists) {
+        if (cur_exp > now_ms) return 0;
+        if (!conn->stmt_lock_steal) {
+            if (sqlite3_prepare_v2(conn->db,
+                "UPDATE _kboot_locks SET owner_token = ?, lease_epoch = ?, expires_at_ms = ? "
+                "WHERE name = ? AND lease_epoch = ? AND expires_at_ms <= ?",
+                -1, &conn->stmt_lock_steal, NULL) != SQLITE_OK) return -1;
+        }
+        int64_t next_ep = cur_ep + 1;
+        sqlite3_stmt *u = conn->stmt_lock_steal;
+        sqlite3_bind_text(u, 1, tok.data ? (const char *)tok.data : "", (int)tok.len, SQLITE_STATIC);
+        sqlite3_bind_int64(u, 2, (sqlite3_int64)next_ep);
+        sqlite3_bind_int64(u, 3, (sqlite3_int64)exp_ms);
+        sqlite3_bind_text(u, 4, name.data ? (const char *)name.data : "", (int)name.len, SQLITE_STATIC);
+        sqlite3_bind_int64(u, 5, (sqlite3_int64)cur_ep);
+        sqlite3_bind_int64(u, 6, (sqlite3_int64)now_ms);
+        sqlite3_step(u);
+        sqlite3_reset(u);
+        return (sqlite3_changes(conn->db) > 0) ? next_ep : 0;
+    }
+
+    if (!conn->stmt_lock_ins) {
+        if (sqlite3_prepare_v2(conn->db,
+            "INSERT OR IGNORE INTO _kboot_locks (name, owner_token, lease_epoch, expires_at_ms) VALUES (?, ?, 1, ?)",
+            -1, &conn->stmt_lock_ins, NULL) != SQLITE_OK) return -1;
+    }
+    sqlite3_stmt *ins = conn->stmt_lock_ins;
+    sqlite3_bind_text(ins, 1, name.data ? (const char *)name.data : "", (int)name.len, SQLITE_STATIC);
+    sqlite3_bind_text(ins, 2, tok.data ? (const char *)tok.data : "", (int)tok.len, SQLITE_STATIC);
+    sqlite3_bind_int64(ins, 3, (sqlite3_int64)exp_ms);
+    sqlite3_step(ins);
+    sqlite3_reset(ins);
+    return (sqlite3_changes(conn->db) > 0) ? 1 : 0;
+}
+
+int32_t kboot_sqlite_lock_release_fast(uint64_t handle, k_sl_u8 name, k_sl_u8 tok, int64_t epoch) {
+    if (!handle) return 0;
+    KbootSqliteConn *conn = (KbootSqliteConn *)(uintptr_t)handle;
+    if (!conn->stmt_lock_rel) {
+        if (sqlite3_prepare_v2(conn->db,
+            "UPDATE _kboot_locks SET owner_token = '', expires_at_ms = 0 "
+            "WHERE name = ? AND owner_token = ? AND lease_epoch = ?",
+            -1, &conn->stmt_lock_rel, NULL) != SQLITE_OK) return 0;
+    }
+    sqlite3_stmt *s = conn->stmt_lock_rel;
+    sqlite3_bind_text(s, 1, name.data ? (const char *)name.data : "", (int)name.len, SQLITE_STATIC);
+    sqlite3_bind_text(s, 2, tok.data ? (const char *)tok.data : "", (int)tok.len, SQLITE_STATIC);
+    sqlite3_bind_int64(s, 3, (sqlite3_int64)epoch);
+    sqlite3_step(s);
+    sqlite3_reset(s);
+    return (sqlite3_changes(conn->db) > 0) ? 1 : 0;
 }

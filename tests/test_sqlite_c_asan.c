@@ -104,7 +104,27 @@ int main(void) {
     assert(sh2 != 0 && kboot_sqlite_cache_misses(db) == misses_before + 1);
     kboot_sqlite_finalize(sh2);
 
-    /* 7. Null/zero/invalid edge cases */
+    /* 7. Fast cache & monotonic fencing distributed lock C kernels */
+    assert(kboot_sqlite_exec(db, sl(
+        "CREATE TABLE _kboot_cache (key TEXT PRIMARY KEY, value TEXT NOT NULL, expires_at_ms INTEGER NOT NULL) WITHOUT ROWID;"
+        "CREATE TABLE _kboot_locks (name TEXT PRIMARY KEY, owner_token TEXT NOT NULL, lease_epoch INTEGER NOT NULL, expires_at_ms INTEGER NOT NULL) WITHOUT ROWID;"
+    ), &err) == 0);
+    assert(kboot_sqlite_cache_put_fast(db, sl("k1"), sl("v1"), 5000) == 0);
+    TestBuf cval = {0};
+    assert(kboot_sqlite_cache_get_fast(db, sl("k1"), 1000, &cval) == 1);
+    assert(strcmp(cval.data, "v1") == 0);
+    cval.len = 0;
+    assert(kboot_sqlite_cache_get_fast(db, sl("k1"), 6000, &cval) == 0);
+    int64_t ep1 = kboot_sqlite_lock_acquire_fast(db, sl("l1"), sl("ownerA"), 5000, 1000);
+    assert(ep1 == 1);
+    assert(kboot_sqlite_lock_acquire_fast(db, sl("l1"), sl("ownerB"), 6000, 2000) == 0); /* still held */
+    assert(kboot_sqlite_lock_release_fast(db, sl("l1"), sl("ownerB"), ep1) == 0); /* wrong owner */
+    assert(kboot_sqlite_lock_release_fast(db, sl("l1"), sl("ownerA"), ep1) == 1);
+    int64_t ep2 = kboot_sqlite_lock_acquire_fast(db, sl("l1"), sl("ownerB"), 8000, 2500);
+    assert(ep2 == 2); /* strictly monotonic fencing epoch */
+    free(cval.data);
+
+    /* 8. Null/zero/invalid edge cases */
     k_sl_u8 null_sl = { NULL, 0 };
     assert(kboot_sqlite_prepare(0, q, &err) == 0);
     assert(kboot_sqlite_prepare(db, sl("SELECT * FROM nonexistent_tbl"), &err) == 0);
