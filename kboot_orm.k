@@ -874,3 +874,161 @@ fn pg_exec_simple(sock: i64, sql: const u8[:], rows_json_out: u8[>..]&) -> i64 {
     rows_json_out.push(']');
     return row_count;
 }
+
+// ---------------------------------------------------------------------------
+// Compile-Time Declarative Model ORM (`@Table`/`@Column`/`@PrimaryKey`/`@Indexed`)
+// Auto-migrates `namespace kboot_models`, zero-SQL inserts/upserts/lookups/pagination.
+// ---------------------------------------------------------------------------
+
+fn stmt_bind_val(stmt: u64, idx: i32, v: i64) { let _ = sqlite_bind_int(stmt, idx, v); }
+fn stmt_bind_val(stmt: u64, idx: i32, v: i32) { let _ = sqlite_bind_int(stmt, idx, v); }
+fn stmt_bind_val(stmt: u64, idx: i32, v: u64) { let _ = sqlite_bind_int(stmt, idx, v as! i64); }
+fn stmt_bind_val(stmt: u64, idx: i32, v: u32) { let _ = sqlite_bind_int(stmt, idx, v); }
+fn stmt_bind_val(stmt: u64, idx: i32, v: bool) { let _ = sqlite_bind_int(stmt, idx, if v { 1 } else { 0 }); }
+fn stmt_bind_val(stmt: u64, idx: i32, v: f64) { let _ = sqlite_bind_real(stmt, idx, v); }
+fn stmt_bind_val(stmt: u64, idx: i32, v: f32) { let _ = sqlite_bind_real(stmt, idx, v); }
+fn stmt_bind_val(stmt: u64, idx: i32, v: const u8[:]) { let _ = sqlite_bind_text(stmt, idx, v); }
+
+fn create_indexes_sql<T>(out: u8[>..]&) {
+    let tbl = decorator_metadata<Table, T>();
+    const for <IN, IA, IM> in decorated<Indexed, T> {
+        const for <CN, CA, CM> in decorated<Column, T> {
+            const if CN == IN {
+                format(out, "CREATE INDEX IF NOT EXISTS idx_", tbl.name, "_", CM.name,
+                       " ON ", tbl.name, "(", CM.name, ");\n");
+            }
+        }
+    }
+}
+
+// Auto-discover and create tables + indexes for every `@Table` struct in `namespace kboot_models`.
+fn auto_migrate_models(db: const Db&) -> i64, kboot_ddd::DomainError {
+    var migrated: i64 = 0;
+    const for <Name, MType, Meta> in decorated<Table, namespace kboot_models> {
+        var ddl: u8[>..] = [];
+        create_table_sql<MType>(ddl);
+        ddl.push('\n');
+        create_indexes_sql<MType>(ddl);
+        let err = db_exec(db, ddl[..]);
+        if kboot_ddd::is_err(err) { return migrated, err; }
+        migrated += 1;
+    }
+    return migrated, kboot_ddd::ok_err();
+}
+
+fn insert_model_impl<T>(db: const Db&, model: T, or_replace: bool) -> kboot_ddd::DomainError {
+    let tbl = decorator_metadata<Table, T>();
+    var sql: u8[>..] = [];
+    if or_replace {
+        format(sql, "INSERT OR REPLACE INTO ", tbl.name, " (");
+    } else {
+        format(sql, "INSERT INTO ", tbl.name, " (");
+    }
+    var cols: i64 = 0;
+    const for <FN, FA, CM> in decorated<Column, T> {
+        if cols > 0 { sql.append(", "); }
+        sql.append(CM.name);
+        cols += 1;
+    }
+    if cols == 0 {
+        return kboot_ddd::err_invariant("no_columns", "model has no @Column fields");
+    }
+    sql.append(") VALUES (");
+    for i in cols {
+        if i > 0 { sql.append(", "); }
+        sql.push('?');
+    }
+    sql.push(')');
+
+    let stmt, err = db_prepare(db, sql[..]);
+    if kboot_ddd::is_err(err) { return err; }
+    defer sqlite_finalize(stmt);
+    var bidx: i32 = 1;
+    const for <FN, FA, CM> in decorated<Column, T> {
+        stmt_bind_val(stmt, bidx, model.FA);
+        bidx += 1;
+    }
+    if sqlite_step(stmt) != SQLITE_DONE {
+        return kboot_ddd::err_conflict("model_insert_conflict", "insert failed (constraint violation)");
+    }
+    return kboot_ddd::ok_err();
+}
+
+fn insert_model<T>(db: const Db&, model: T) -> kboot_ddd::DomainError {
+    return insert_model_impl(db, model, false);
+}
+
+fn upsert_model<T>(db: const Db&, model: T) -> kboot_ddd::DomainError {
+    return insert_model_impl(db, model, true);
+}
+
+fn model_pk_col<T>(out: u8[>..]&) -> bool {
+    const for <PN, PA, PM> in decorated<PrimaryKey, T> {
+        const for <CN, CA, CM> in decorated<Column, T> {
+            const if CN == PN {
+                out.append(CM.name);
+                return true;
+            }
+        }
+        out.append(PN);
+        return true;
+    }
+    return false;
+}
+
+fn find_by_id_json<T>(db: const Db&, id: const u8[:], out: u8[>..]&) -> bool, kboot_ddd::DomainError {
+    let tbl = decorator_metadata<Table, T>();
+    var pk: u8[>..] = [];
+    if !model_pk_col<T>(pk) {
+        return false, kboot_ddd::err_invariant("no_primary_key", "model has no @PrimaryKey field");
+    }
+    var sql: u8[>..] = [];
+    format(sql, "SELECT * FROM ", tbl.name, " WHERE ", pk[..], " = ? LIMIT 1");
+    let stmt, err = db_prepare(db, sql[..]);
+    if kboot_ddd::is_err(err) { return false, err; }
+    defer sqlite_finalize(stmt);
+    let _ = sqlite_bind_text(stmt, 1, id);
+    if sqlite_step(stmt) != SQLITE_ROW {
+        return false, kboot_ddd::ok_err();
+    }
+    row_to_json(stmt, out);
+    return true, kboot_ddd::ok_err();
+}
+
+fn delete_by_id<T>(db: const Db&, id: const u8[:]) -> bool, kboot_ddd::DomainError {
+    let tbl = decorator_metadata<Table, T>();
+    var pk: u8[>..] = [];
+    if !model_pk_col<T>(pk) {
+        return false, kboot_ddd::err_invariant("no_primary_key", "model has no @PrimaryKey field");
+    }
+    var sql: u8[>..] = [];
+    format(sql, "DELETE FROM ", tbl.name, " WHERE ", pk[..], " = ?");
+    let stmt, err = db_prepare(db, sql[..]);
+    if kboot_ddd::is_err(err) { return false, err; }
+    let _ = sqlite_bind_text(stmt, 1, id);
+    let _ = sqlite_step(stmt);
+    sqlite_finalize(stmt);
+    return sqlite_changes(db.handle) > 0, kboot_ddd::ok_err();
+}
+
+fn paginate_model_json<T>(db: const Db&, order_col: const u8[:], desc: bool,
+                          page: i64, per_page: i64, out: u8[>..]&) -> i64, kboot_ddd::DomainError {
+    let tbl = decorator_metadata<Table, T>();
+    var qb = QueryBuilder { .. };
+    qb_from(qb, tbl.name);
+    if order_col.len > 0 { qb_order_by(qb, order_col, desc); }
+    return qb_paginate_json(db, qb, page, per_page, out);
+}
+
+fn models_manifest_json(out: u8[>..]&) {
+    out.push('[');
+    var count: i64 = 0;
+    const for <Name, MType, Meta> in decorated<Table, namespace kboot_models> {
+        if count > 0 { out.push(','); }
+        out.append("{\"model\":"); json::format_string(out, Name);
+        out.append(",\"table\":"); json::format_string(out, Meta.name);
+        out.push('}');
+        count += 1;
+    }
+    out.push(']');
+}
