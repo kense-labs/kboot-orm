@@ -5,8 +5,10 @@
 namespace kboot_orm;
 
 import std;
+import os;
 import ffi;
 import net;
+import base64;
 import json;
 import kboot_ddd;
 
@@ -60,6 +62,7 @@ extern "sqlite3" {
     fn raw_sqlite3_column_bytes(stmt: u64, col: i32) -> i32 = "sqlite3_column_bytes";
     fn raw_sqlite3_changes(db: u64) -> i32 = "sqlite3_changes";
     fn raw_sqlite3_errmsg(db: u64) -> u64 = "sqlite3_errmsg";
+    fn raw_sqlite3_get_autocommit(db: u64) -> i32 = "sqlite3_get_autocommit";
 }
 
 // ---------------------------------------------------------------------------
@@ -76,28 +79,79 @@ struct StmtCacheSlot {
 
 struct SqliteConnSlot {
     active: bool = false,
+    is_pg: bool = false,
     raw_db: u64 = 0,
+    pg_sock: i64 = -1,
+    pg_changes: i64 = 0,
+    pg_in_tx: bool = false,
+    pg_last_err: u8[..255] = "",
+    pg_host: u8[..127] = "",
+    pg_port: i32 = 5432,
+    pg_user: u8[..63] = "",
+    pg_pass: u8[..127] = "",
+    pg_db: u8[..63] = "",
+    mu: u64 = 0,
+    tx_depth: i32 = 0,
     clock: u64 = 0,
     hits: i64 = 0,
     misses: i64 = 0,
     cache: StmtCacheSlot[64] = [StmtCacheSlot { .. }; 64],
 }
 
+let PG_STMT_TAG: u64 = 0x8000000000000000;
+
+struct PgParamSpan {
+    is_null: bool = true,
+    off: i64 = 0,
+    len: i64 = 0,
+}
+
+struct PgStmtMeta {
+    active: bool = false,
+    db_idx: i64 = -1,
+    sql_off: i64 = 0,
+    sql_len: i64 = 0,
+    param_count: i32 = 0,
+    params: PgParamSpan[64] = [PgParamSpan { .. }; 64],
+    executed: bool = false,
+    failed: bool = false,
+    row_cursor: i64 = -1,
+    num_cols: i32 = 0,
+    col_start: i64 = 0,
+    row_start: i64 = 0,
+    row_count: i64 = 0,
+    wire_off: i64 = 0,
+    wire_len: i64 = 0,
+}
+
+let PG_STMT_CAP: i64 = 128;
+let PG_ARENA_CAP: i64 = 4194304;
+let PG_COL_CAP: i64 = 1024;
+let PG_ROW_CAP: i64 = 32768;
+
 var g_orm_pool: SqliteConnSlot[256] = [SqliteConnSlot { .. }; 256];
-var g_orm_lock_mem: u64 = 0;
+var g_pg_active: i64 = 0;
+var g_pg_slots: PgStmtMeta[128] = [PgStmtMeta { .. }; 128];
+var g_pg_arena_used: i64 = 0;
+var g_pg_col_used: i64 = 0;
+var g_pg_row_used: i64 = 0;
+var g_pg_arena: u8[4194304] = [0; 4194304];
+var g_pg_col_names: u8[..63][1024] = [""; 1024];
+var g_pg_col_oids: i64[1024] = [0; 1024];
+var g_pg_row_offsets: i64[32768] = [0; 32768];
+var g_orm_lock_buf: u8[16] = [0; 16];
+
+fn orm_lock_ptr() -> u64 {
+    return (ffi::slice_ptr(g_orm_lock_buf[..]) + 7) & 0xFFFFFFFFFFFFFFF8;
+}
 
 fn orm_lock_acquire() {
-    if g_orm_lock_mem == 0 {
-        g_orm_lock_mem = ffi::alloc(8);
-        ffi::atomic_store_i64(g_orm_lock_mem, 0);
-    }
-    while !ffi::atomic_cas_i64(g_orm_lock_mem, 0, 1) {}
+    let p = orm_lock_ptr();
+    while !ffi::atomic_cas_i64(p, 0, 1) {}
 }
 
 fn orm_lock_release() {
-    if g_orm_lock_mem != 0 {
-        ffi::atomic_store_i64(g_orm_lock_mem, 0);
-    }
+    ffi::atomic_store_i64(orm_lock_ptr(), 0);
 }
 
 fn sql_fnv1a(s: const u8[:]) -> u64 {
@@ -116,8 +170,36 @@ fn orm_raw_db(db_h: u64) -> u64 {
     return g_orm_pool[idx].raw_db;
 }
 
+fn orm_conn_active(db_h: u64) -> bool {
+    if db_h == 0 || db_h > 256 { return false; }
+    return g_orm_pool[(db_h - 1) as i64].active;
+}
+
+fn orm_is_pg(db_h: u64) -> bool {
+    if db_h == 0 || db_h > 256 { return false; }
+    let idx = (db_h - 1) as i64;
+    return g_orm_pool[idx].active && g_orm_pool[idx].is_pg;
+}
+
+fn orm_in_autocommit(db_h: u64) -> bool {
+    if db_h == 0 || db_h > 256 { return true; }
+    let idx = (db_h - 1) as i64;
+    if !g_orm_pool[idx].active { return true; }
+    if g_orm_pool[idx].is_pg { return !g_orm_pool[idx].pg_in_tx; }
+    let raw = g_orm_pool[idx].raw_db;
+    return raw == 0 || raw_sqlite3_get_autocommit(raw) != 0;
+}
+
 fn sqlite_errmsg(db_h: u64, out: u8[>..]&) -> i32 {
-    let raw = orm_raw_db(db_h);
+    if db_h == 0 || db_h > 256 { return 0; }
+    let idx = (db_h - 1) as i64;
+    if !g_orm_pool[idx].active { return 0; }
+    if g_orm_pool[idx].is_pg {
+        if g_orm_pool[idx].pg_last_err.len == 0 { return 0; }
+        out.append(g_orm_pool[idx].pg_last_err[..]);
+        return 1;
+    }
+    let raw = g_orm_pool[idx].raw_db;
     if raw == 0 { return 0; }
     let p = raw_sqlite3_errmsg(raw);
     if p == 0 { return 0; }
@@ -145,17 +227,19 @@ fn sqlite_open_raw(path: const u8[:], err_out: u8[>..]&) -> u64 {
     let pragmas = "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;\0";
     let _ = raw_sqlite3_exec(raw, pragmas[0], 0, 0, 0);
 
+    let mu = ffi::mutex_new();
     orm_lock_acquire();
     var slot_idx: i64 = -1;
     for i in 256 {
         if !g_orm_pool[i].active {
-            g_orm_pool[i] = SqliteConnSlot { active: true, raw_db: raw, .. };
+            g_orm_pool[i] = SqliteConnSlot { active: true, raw_db: raw, mu: mu, tx_depth: 0, .. };
             slot_idx = i;
             break;
         }
     }
     orm_lock_release();
     if slot_idx < 0 {
+        if mu != 0 { ffi::mutex_free(mu); }
         let _ = raw_sqlite3_close_v2(raw);
         err_out.append("kboot_orm connection pool full (max 256)");
         return 0;
@@ -166,40 +250,61 @@ fn sqlite_open_raw(path: const u8[:], err_out: u8[>..]&) -> u64 {
 fn sqlite_close_raw(db_h: u64) {
     if db_h == 0 || db_h > 256 { return; }
     let idx = (db_h - 1) as i64;
-    if !g_orm_pool[idx].active { return; }
+    var stmts_to_fin: u64[64] = [0; 64];
+    var raw: u64 = 0;
+    var pg_s: i64 = -1;
+    var is_pg = false;
+    var mu: u64 = 0;
+    orm_lock_acquire();
+    if g_orm_pool[idx].active {
+        is_pg = g_orm_pool[idx].is_pg;
+        raw = g_orm_pool[idx].raw_db;
+        pg_s = g_orm_pool[idx].pg_sock;
+        mu = g_orm_pool[idx].mu;
+        if mu != 0 { ffi::mutex_lock(mu); }
+        for i in 64 {
+            stmts_to_fin[i] = g_orm_pool[idx].cache[i].stmt;
+        }
+        g_orm_pool[idx] = SqliteConnSlot { .. };
+        if mu != 0 { ffi::mutex_unlock(mu); }
+    }
+    orm_lock_release();
+    if is_pg {
+        if pg_s > 0 { net::close(pg_s); }
+        if mu != 0 { ffi::mutex_free(mu); }
+        return;
+    }
+    if raw == 0 { return; }
     for i in 64 {
-        let st = g_orm_pool[idx].cache[i].stmt;
-        if st != 0 {
-            let _ = raw_sqlite3_finalize(st);
-            g_orm_pool[idx].cache[i].stmt = 0;
+        if stmts_to_fin[i] != 0 {
+            let _ = raw_sqlite3_finalize(stmts_to_fin[i]);
         }
     }
-    let raw = g_orm_pool[idx].raw_db;
-    orm_lock_acquire();
-    g_orm_pool[idx] = SqliteConnSlot { .. };
-    orm_lock_release();
-    if raw != 0 {
-        let _ = raw_sqlite3_close_v2(raw);
-    }
+    let _ = raw_sqlite3_close_v2(raw);
+    if mu != 0 { ffi::mutex_free(mu); }
 }
 
 fn sqlite_exec_busy_retry(raw: u64, csql: const u8[:]) -> i32 {
     var rc: i32 = SQLITE_BUSY;
-    for attempt in 8 {
+    for attempt in 4 {
         rc = raw_sqlite3_exec(raw, csql[0], 0, 0, 0);
-        if rc != SQLITE_BUSY && rc != SQLITE_LOCKED { return rc; }
+        if rc != SQLITE_LOCKED { return rc; }
         let _ = attempt;
+        sleep_ms(1);
     }
     return rc;
 }
 
 fn sqlite_exec_raw(db_h: u64, sql: const u8[:], err_out: u8[>..]&) -> i32 {
+    if orm_is_pg(db_h) {
+        return pg_conn_exec_simple((db_h - 1) as i64, sql, err_out);
+    }
     let raw = orm_raw_db(db_h);
     if raw == 0 { err_out.append("database closed"); return 1; }
     var csql: u8[>..] = [];
     csql.append(sql);
     csql.push(0);
-    let rc = sqlite_exec_busy_retry(raw, csql[..]);
+    let rc = raw_sqlite3_exec(raw, csql[0], 0, 0, 0);
     if rc != SQLITE_OK {
         let p = raw_sqlite3_errmsg(raw);
         if p != 0 { let _ = ffi::cstr(p, err_out); }
@@ -209,9 +314,20 @@ fn sqlite_exec_raw(db_h: u64, sql: const u8[:], err_out: u8[>..]&) -> i32 {
 
 fn sqlite_prepare_fast(db_h: u64, sql: const u8[:]) -> u64 {
     if db_h == 0 || db_h > 256 || sql.len == 0 { return 0; }
+    if orm_is_pg(db_h) {
+        return pg_stmt_prepare((db_h - 1) as i64, sql);
+    }
     let idx = (db_h - 1) as i64;
-    if !g_orm_pool[idx].active { return 0; }
+    orm_lock_acquire();
+    if !g_orm_pool[idx].active {
+        orm_lock_release();
+        return 0;
+    }
     let raw = g_orm_pool[idx].raw_db;
+    let mu = g_orm_pool[idx].mu;
+    if mu != 0 { ffi::mutex_lock(mu); }
+    orm_lock_release();
+
     let can_cache = sql.len <= 511;
     if can_cache {
         let h = sql_fnv1a(sql);
@@ -224,7 +340,9 @@ fn sqlite_prepare_fast(db_h: u64, sql: const u8[:]) -> u64 {
                 g_orm_pool[idx].cache[i].lru = g_orm_pool[idx].clock;
                 g_orm_pool[idx].cache[i].in_use = true;
                 g_orm_pool[idx].hits += 1;
-                return g_orm_pool[idx].cache[i].stmt;
+                let st_hit = g_orm_pool[idx].cache[i].stmt;
+                if mu != 0 { ffi::mutex_unlock(mu); }
+                return st_hit;
             }
         }
     }
@@ -233,8 +351,12 @@ fn sqlite_prepare_fast(db_h: u64, sql: const u8[:]) -> u64 {
     csql.push(0);
     var st: u64 = 0;
     let rc = raw_sqlite3_prepare_v2(raw, csql[0], sql.len as! i32, st, 0);
-    if rc != SQLITE_OK || st == 0 { return 0; }
+    if rc != SQLITE_OK || st == 0 {
+        if mu != 0 { ffi::mutex_unlock(mu); }
+        return 0;
+    }
     g_orm_pool[idx].misses += 1;
+    var evicted_stmt: u64 = 0;
     if can_cache {
         var evict: i64 = -1;
         var oldest: u64 = 0xFFFFFFFFFFFFFFFF;
@@ -249,9 +371,7 @@ fn sqlite_prepare_fast(db_h: u64, sql: const u8[:]) -> u64 {
             }
         }
         if evict >= 0 {
-            if g_orm_pool[idx].cache[evict].stmt != 0 {
-                let _ = raw_sqlite3_finalize(g_orm_pool[idx].cache[evict].stmt);
-            }
+            evicted_stmt = g_orm_pool[idx].cache[evict].stmt;
             g_orm_pool[idx].clock += 1;
             g_orm_pool[idx].cache[evict] = StmtCacheSlot {
                 hash: sql_fnv1a(sql),
@@ -261,6 +381,10 @@ fn sqlite_prepare_fast(db_h: u64, sql: const u8[:]) -> u64 {
                 sql: kboot_ddd::clip(sql, 511),
             };
         }
+    }
+    if mu != 0 { ffi::mutex_unlock(mu); }
+    if evicted_stmt != 0 {
+        let _ = raw_sqlite3_finalize(evicted_stmt);
     }
     return st;
 }
@@ -275,6 +399,7 @@ fn sqlite_prepare_raw(db_h: u64, sql: const u8[:], err_out: u8[>..]&) -> u64 {
 
 fn sqlite_bind_text(stmt: u64, idx: i32, val: const u8[:]) -> i32 {
     if stmt == 0 { return 1; }
+    if (stmt & PG_STMT_TAG) != 0 { return pg_stmt_bind_text(stmt, idx, val); }
     if val.len == 0 {
         let empty = "\0";
         return raw_sqlite3_bind_text(stmt, idx, ffi::slice_ptr(empty), 0, SQLITE_TRANSIENT);
@@ -284,46 +409,55 @@ fn sqlite_bind_text(stmt: u64, idx: i32, val: const u8[:]) -> i32 {
 
 fn sqlite_bind_int(stmt: u64, idx: i32, val: i64) -> i32 {
     if stmt == 0 { return 1; }
+    if (stmt & PG_STMT_TAG) != 0 { return pg_stmt_bind_int(stmt, idx, val); }
     return raw_sqlite3_bind_int64(stmt, idx, val);
 }
 
 fn sqlite_bind_real(stmt: u64, idx: i32, val: f64) -> i32 {
     if stmt == 0 { return 1; }
+    if (stmt & PG_STMT_TAG) != 0 { return pg_stmt_bind_real(stmt, idx, val); }
     return raw_sqlite3_bind_double(stmt, idx, val);
 }
 
 fn sqlite_bind_null(stmt: u64, idx: i32) -> i32 {
     if stmt == 0 { return 1; }
+    if (stmt & PG_STMT_TAG) != 0 { return pg_stmt_bind_null(stmt, idx); }
     return raw_sqlite3_bind_null(stmt, idx);
 }
 
 fn sqlite_step(stmt: u64) -> i32 {
     if stmt == 0 { return 1; }
+    if (stmt & PG_STMT_TAG) != 0 { return pg_stmt_step(stmt); }
     return raw_sqlite3_step(stmt);
 }
 
 fn sqlite_col_count(stmt: u64) -> i32 {
     if stmt == 0 { return 0; }
+    if (stmt & PG_STMT_TAG) != 0 { return pg_stmt_col_count(stmt); }
     return raw_sqlite3_column_count(stmt);
 }
 
 fn sqlite_col_type(stmt: u64, col: i32) -> i32 {
     if stmt == 0 { return SQLITE_TYPE_NULL; }
+    if (stmt & PG_STMT_TAG) != 0 { return pg_stmt_col_type(stmt, col); }
     return raw_sqlite3_column_type(stmt, col);
 }
 
 fn sqlite_col_int(stmt: u64, col: i32) -> i64 {
     if stmt == 0 { return 0; }
+    if (stmt & PG_STMT_TAG) != 0 { return pg_stmt_col_int(stmt, col); }
     return raw_sqlite3_column_int64(stmt, col);
 }
 
 fn sqlite_col_real(stmt: u64, col: i32) -> f64 {
     if stmt == 0 { return 0.0; }
+    if (stmt & PG_STMT_TAG) != 0 { return pg_stmt_col_real(stmt, col); }
     return raw_sqlite3_column_double(stmt, col);
 }
 
 fn sqlite_col_text(stmt: u64, col: i32, out: u8[>..]&) -> i32 {
     if stmt == 0 { return 0; }
+    if (stmt & PG_STMT_TAG) != 0 { return pg_stmt_col_text(stmt, col, out); }
     let p = raw_sqlite3_column_text(stmt, col);
     if p == 0 { return 0; }
     let n = raw_sqlite3_column_bytes(stmt, col);
@@ -335,6 +469,7 @@ fn sqlite_col_text(stmt: u64, col: i32, out: u8[>..]&) -> i32 {
 
 fn sqlite_col_name(stmt: u64, col: i32, out: u8[>..]&) -> i32 {
     if stmt == 0 { return 0; }
+    if (stmt & PG_STMT_TAG) != 0 { return pg_stmt_col_name(stmt, col, out); }
     let p = raw_sqlite3_column_name(stmt, col);
     if p == 0 { return 0; }
     let _ = ffi::cstr(p, out);
@@ -343,32 +478,50 @@ fn sqlite_col_name(stmt: u64, col: i32, out: u8[>..]&) -> i32 {
 
 fn sqlite_reset(stmt: u64) -> i32 {
     if stmt == 0 { return 1; }
+    if (stmt & PG_STMT_TAG) != 0 { return pg_stmt_reset(stmt); }
     let _ = raw_sqlite3_clear_bindings(stmt);
     return raw_sqlite3_reset(stmt);
 }
 
 fn sqlite_finalize(stmt: u64) {
     if stmt == 0 { return; }
+    if (stmt & PG_STMT_TAG) != 0 { pg_stmt_finalize(stmt); return; }
     let raw = raw_sqlite3_db_handle(stmt);
     if raw != 0 {
+        orm_lock_acquire();
+        var found_slot: i64 = -1;
+        var mu: u64 = 0;
         for d in 256 {
             if g_orm_pool[d].active && g_orm_pool[d].raw_db == raw {
-                for i in 64 {
-                    if g_orm_pool[d].cache[i].stmt == stmt {
-                        let _ = raw_sqlite3_reset(stmt);
-                        let _ = raw_sqlite3_clear_bindings(stmt);
-                        g_orm_pool[d].cache[i].in_use = false;
-                        return;
-                    }
-                }
+                found_slot = d;
+                mu = g_orm_pool[d].mu;
+                if mu != 0 { ffi::mutex_lock(mu); }
                 break;
             }
+        }
+        orm_lock_release();
+        if found_slot >= 0 {
+            var returned_to_cache = false;
+            for i in 64 {
+                if g_orm_pool[found_slot].cache[i].stmt == stmt {
+                    let _ = raw_sqlite3_reset(stmt);
+                    let _ = raw_sqlite3_clear_bindings(stmt);
+                    g_orm_pool[found_slot].cache[i].in_use = false;
+                    returned_to_cache = true;
+                    break;
+                }
+            }
+            if mu != 0 { ffi::mutex_unlock(mu); }
+            if returned_to_cache { return; }
         }
     }
     let _ = raw_sqlite3_finalize(stmt);
 }
 
 fn sqlite_changes(db_h: u64) -> i64 {
+    if orm_is_pg(db_h) {
+        return g_orm_pool[(db_h - 1) as i64].pg_changes;
+    }
     let raw = orm_raw_db(db_h);
     if raw == 0 { return 0; }
     return raw_sqlite3_changes(raw);
@@ -385,29 +538,31 @@ fn sqlite_cache_misses(db_h: u64) -> i64 {
 }
 
 fn sqlite_row_json(stmt: u64, out: u8[>..]&) {
-    let ncols = raw_sqlite3_column_count(stmt);
+    let ncols = sqlite_col_count(stmt);
     out.push('{');
     var name_buf: u8[>..] = [];
     var txt_buf: u8[>..] = [];
     for c in ncols {
         if c > 0 { out.push(','); }
         name_buf.clear();
-        let np = raw_sqlite3_column_name(stmt, c);
-        if np != 0 { let _ = ffi::cstr(np, name_buf); }
+        let _ = sqlite_col_name(stmt, c, name_buf);
         json::format_string(out, name_buf[..]);
         out.push(':');
-        let ct = raw_sqlite3_column_type(stmt, c);
+        let ct = sqlite_col_type(stmt, c);
         if ct == SQLITE_TYPE_INT {
-            json::format_int(out, raw_sqlite3_column_int64(stmt, c));
+            json::format_int(out, sqlite_col_int(stmt, c));
         } else if ct == SQLITE_TYPE_FLOAT {
-            format(out, raw_sqlite3_column_double(stmt, c));
+            let fv = sqlite_col_real(stmt, c);
+            if fv != fv || (fv - fv) != 0.0 {
+                out.append("null");
+            } else {
+                format(out, fv);
+            }
         } else if ct == SQLITE_TYPE_NULL {
             out.append("null");
         } else {
             txt_buf.clear();
-            let tp = raw_sqlite3_column_text(stmt, c);
-            let tn = raw_sqlite3_column_bytes(stmt, c);
-            if tp != 0 && tn > 0 { let _ = ffi::bytes(tp, tn, txt_buf); }
+            let _ = sqlite_col_text(stmt, c, txt_buf);
             json::format_string(out, txt_buf[..]);
         }
     }
@@ -418,13 +573,15 @@ fn sqlite_rows_json(stmt: u64, out: u8[>..]&) -> i64 {
     out.push('[');
     var cnt: i64 = 0;
     loop {
-        let rc = raw_sqlite3_step(stmt);
+        let rc = sqlite_step(stmt);
         if rc == SQLITE_ROW {
             if cnt > 0 { out.push(','); }
             sqlite_row_json(stmt, out);
             cnt += 1;
-        } else {
+        } else if rc == SQLITE_DONE {
             break;
+        } else {
+            return -1;
         }
     }
     out.push(']');
@@ -435,8 +592,8 @@ fn sqlite_query_text_i64(db_h: u64, sql: const u8[:], id_param: i64, col_idx: i3
     let st = sqlite_prepare_fast(db_h, sql);
     if st == 0 { return 0; }
     defer sqlite_finalize(st);
-    let _ = raw_sqlite3_bind_int64(st, 1, id_param);
-    if raw_sqlite3_step(st) != SQLITE_ROW { return 0; }
+    let _ = sqlite_bind_int(st, 1, id_param);
+    if sqlite_step(st) != SQLITE_ROW { return 0; }
     return sqlite_col_text(st, col_idx, out);
 }
 
@@ -444,8 +601,8 @@ fn sqlite_query_row_json_i64(db_h: u64, sql: const u8[:], id_param: i64, out: u8
     let st = sqlite_prepare_fast(db_h, sql);
     if st == 0 { return 0; }
     defer sqlite_finalize(st);
-    let _ = raw_sqlite3_bind_int64(st, 1, id_param);
-    if raw_sqlite3_step(st) != SQLITE_ROW { return 0; }
+    let _ = sqlite_bind_int(st, 1, id_param);
+    if sqlite_step(st) != SQLITE_ROW { return 0; }
     sqlite_row_json(st, out);
     return 1;
 }
@@ -465,7 +622,7 @@ fn sqlite_cache_put_fast(db_h: u64, key: const u8[:], val: const u8[:], exp_ms: 
     let _ = sqlite_bind_text(st, 1, key);
     let _ = sqlite_bind_text(st, 2, val);
     let _ = sqlite_bind_int(st, 3, exp_ms);
-    return if raw_sqlite3_step(st) == SQLITE_DONE { 0 } else { 1 };
+    return if sqlite_step(st) == SQLITE_DONE { 0 } else { 1 };
 }
 
 fn sqlite_cache_get_fast(db_h: u64, key: const u8[:], now_ms: i64, val_out: u8[>..]&) -> i32 {
@@ -475,8 +632,171 @@ fn sqlite_cache_get_fast(db_h: u64, key: const u8[:], now_ms: i64, val_out: u8[>
     defer sqlite_finalize(st);
     let _ = sqlite_bind_text(st, 1, key);
     let _ = sqlite_bind_int(st, 2, now_ms);
-    if raw_sqlite3_step(st) != SQLITE_ROW { return 0; }
+    if sqlite_step(st) != SQLITE_ROW { return 0; }
     return sqlite_col_text(st, 0, val_out);
+}
+
+fn sqlite_tx_begin_raw(db_h: u64) -> i32 {
+    if db_h == 0 || db_h > 256 { return 1; }
+    let idx = (db_h - 1) as i64;
+    if !g_orm_pool[idx].active { return 1; }
+    if g_orm_pool[idx].is_pg {
+        var depth = g_orm_pool[idx].tx_depth;
+        if depth > 0 && !g_orm_pool[idx].pg_in_tx {
+            depth = 0;
+            g_orm_pool[idx].tx_depth = 0;
+        }
+        var err_ign: u8[>..] = [];
+        var rc: i32 = SQLITE_OK;
+        if depth <= 0 {
+            rc = pg_conn_exec_simple(idx, "BEGIN;", err_ign);
+        } else {
+            var sp: u8[>..] = [];
+            format(sp, "SAVEPOINT _kboot_sp_", depth, ";");
+            rc = pg_conn_exec_simple(idx, sp[..], err_ign);
+        }
+        if rc == SQLITE_OK { g_orm_pool[idx].tx_depth = depth + 1; }
+        return rc;
+    }
+    let raw = g_orm_pool[idx].raw_db;
+    var depth = g_orm_pool[idx].tx_depth;
+    if depth > 0 && raw_sqlite3_get_autocommit(raw) != 0 {
+        depth = 0;
+        g_orm_pool[idx].tx_depth = 0;
+    }
+    var rc: i32 = SQLITE_OK;
+    if depth <= 0 {
+        let beg = "BEGIN IMMEDIATE;\0";
+        rc = sqlite_exec_busy_retry(raw, beg[..]);
+    } else {
+        var sp: u8[>..] = [];
+        format(sp, "SAVEPOINT _kboot_sp_", depth, ";");
+        sp.push(0);
+        rc = sqlite_exec_busy_retry(raw, sp[..]);
+    }
+    if rc == SQLITE_OK { g_orm_pool[idx].tx_depth = depth + 1; }
+    return rc;
+}
+
+fn orm_sat_exp_ms(now_ms: i64, ttl_ms: i64) -> i64 {
+    if ttl_ms <= 0 { return 0; }
+    if now_ms > kboot_ddd::I64_MAX_VAL - ttl_ms { return kboot_ddd::I64_MAX_VAL; }
+    let exp = now_ms + ttl_ms;
+    return if exp > 0 { exp } else { 1 };
+}
+
+fn sqlite_tx_commit_with_err(db_h: u64, err_out: u8[>..]&) -> i32 {
+    if db_h == 0 || db_h > 256 { return 1; }
+    let idx = (db_h - 1) as i64;
+    if !g_orm_pool[idx].active { return 1; }
+    if g_orm_pool[idx].is_pg {
+        let depth = g_orm_pool[idx].tx_depth;
+        var rc: i32 = SQLITE_OK;
+        if depth <= 1 {
+            rc = pg_conn_exec_simple(idx, "COMMIT;", err_out);
+            if rc != SQLITE_OK {
+                var ign: u8[>..] = [];
+                let _ = pg_conn_exec_simple(idx, "ROLLBACK;", ign);
+            }
+            g_orm_pool[idx].tx_depth = if g_orm_pool[idx].pg_in_tx { 1 } else { 0 };
+        } else {
+            var sp: u8[>..] = [];
+            format(sp, "RELEASE SAVEPOINT _kboot_sp_", depth - 1, ";");
+            rc = pg_conn_exec_simple(idx, sp[..], err_out);
+            if rc == SQLITE_OK {
+                g_orm_pool[idx].tx_depth = depth - 1;
+            } else {
+                var rbk_sp: u8[>..] = [];
+                format(rbk_sp, "ROLLBACK TO SAVEPOINT _kboot_sp_", depth - 1, "; RELEASE SAVEPOINT _kboot_sp_", depth - 1, ";");
+                var ign: u8[>..] = [];
+                let rrc = pg_conn_exec_simple(idx, rbk_sp[..], ign);
+                if rrc == SQLITE_OK { g_orm_pool[idx].tx_depth = depth - 1; }
+                else if !g_orm_pool[idx].pg_in_tx { g_orm_pool[idx].tx_depth = 0; }
+            }
+        }
+        return rc;
+    }
+    let raw = g_orm_pool[idx].raw_db;
+    let depth = g_orm_pool[idx].tx_depth;
+    var rc: i32 = SQLITE_OK;
+    if depth <= 1 {
+        let com = "COMMIT;\0";
+        rc = sqlite_exec_busy_retry(raw, com[..]);
+        if rc == SQLITE_OK {
+            g_orm_pool[idx].tx_depth = if raw_sqlite3_get_autocommit(raw) != 0 { 0 } else { 1 };
+        } else {
+            let _ = sqlite_errmsg(db_h, err_out);
+            let rbk = "ROLLBACK;\0";
+            let _ = sqlite_exec_busy_retry(raw, rbk[..]);
+            g_orm_pool[idx].tx_depth = if raw_sqlite3_get_autocommit(raw) != 0 { 0 } else { 1 };
+        }
+    } else {
+        var sp: u8[>..] = [];
+        format(sp, "RELEASE SAVEPOINT _kboot_sp_", depth - 1, ";");
+        sp.push(0);
+        rc = sqlite_exec_busy_retry(raw, sp[..]);
+        if rc == SQLITE_OK {
+            g_orm_pool[idx].tx_depth = depth - 1;
+        } else {
+            let _ = sqlite_errmsg(db_h, err_out);
+            var rbk_sp: u8[>..] = [];
+            format(rbk_sp, "ROLLBACK TO SAVEPOINT _kboot_sp_", depth - 1, "; RELEASE SAVEPOINT _kboot_sp_", depth - 1, ";");
+            rbk_sp.push(0);
+            let rrc = sqlite_exec_busy_retry(raw, rbk_sp[..]);
+            if rrc == SQLITE_OK {
+                g_orm_pool[idx].tx_depth = depth - 1;
+            } else if raw_sqlite3_get_autocommit(raw) != 0 {
+                g_orm_pool[idx].tx_depth = 0;
+            }
+        }
+    }
+    return rc;
+}
+
+fn sqlite_tx_commit_raw(db_h: u64) -> i32 {
+    var ignored: u8[>..] = [];
+    return sqlite_tx_commit_with_err(db_h, ignored);
+}
+
+fn sqlite_tx_rollback_raw(db_h: u64) -> i32 {
+    if db_h == 0 || db_h > 256 { return 1; }
+    let idx = (db_h - 1) as i64;
+    if !g_orm_pool[idx].active { return 1; }
+    if g_orm_pool[idx].is_pg {
+        let depth = g_orm_pool[idx].tx_depth;
+        var ign: u8[>..] = [];
+        var rc: i32 = SQLITE_OK;
+        if depth <= 1 {
+            rc = pg_conn_exec_simple(idx, "ROLLBACK;", ign);
+            g_orm_pool[idx].tx_depth = if g_orm_pool[idx].pg_in_tx { 1 } else { 0 };
+        } else {
+            var sp: u8[>..] = [];
+            format(sp, "ROLLBACK TO SAVEPOINT _kboot_sp_", depth - 1, "; RELEASE SAVEPOINT _kboot_sp_", depth - 1, ";");
+            rc = pg_conn_exec_simple(idx, sp[..], ign);
+            if rc == SQLITE_OK { g_orm_pool[idx].tx_depth = depth - 1; }
+            else if !g_orm_pool[idx].pg_in_tx { g_orm_pool[idx].tx_depth = 0; }
+        }
+        return rc;
+    }
+    let raw = g_orm_pool[idx].raw_db;
+    let depth = g_orm_pool[idx].tx_depth;
+    var rc: i32 = SQLITE_OK;
+    if depth <= 1 {
+        let rbk = "ROLLBACK;\0";
+        rc = sqlite_exec_busy_retry(raw, rbk[..]);
+        g_orm_pool[idx].tx_depth = if raw_sqlite3_get_autocommit(raw) != 0 { 0 } else { 1 };
+    } else {
+        var sp: u8[>..] = [];
+        format(sp, "ROLLBACK TO SAVEPOINT _kboot_sp_", depth - 1, "; RELEASE SAVEPOINT _kboot_sp_", depth - 1, ";");
+        sp.push(0);
+        rc = sqlite_exec_busy_retry(raw, sp[..]);
+        if rc == SQLITE_OK {
+            g_orm_pool[idx].tx_depth = depth - 1;
+        } else if raw_sqlite3_get_autocommit(raw) != 0 {
+            g_orm_pool[idx].tx_depth = 0;
+        }
+    }
+    return rc;
 }
 
 fn sqlite_lock_acquire_fast(db_h: u64, name: const u8[:], tok: const u8[:], exp_ms: i64, now_ms: i64) -> i64 {
@@ -662,6 +982,69 @@ fn db_open_sqlite(path: const u8[:]) -> Db, kboot_ddd::DomainError {
     return Db { handle: h, driver: "sqlite" }, kboot_ddd::ok_err();
 }
 
+fn db_open_postgres(host: const u8[:], port: i32, user: const u8[:], password: const u8[:],
+                    database: const u8[:]) -> Db, kboot_ddd::DomainError {
+    let eff_port = if port > 0 { port } else { 5432 };
+    let sock = pg_connect_ex(host, eff_port, user, password, database, 5000, true);
+    if sock <= 0 {
+        return Db { .. }, kboot_ddd::err_infra("db_open_failed", "postgresql connection or authentication failed");
+    }
+    let mu = ffi::mutex_new();
+    orm_lock_acquire();
+    var slot_idx: i64 = -1;
+    for i in 256 {
+        if !g_orm_pool[i].active {
+            g_orm_pool[i] = SqliteConnSlot {
+                active: true,
+                is_pg: true,
+                raw_db: 0,
+                pg_sock: sock,
+                pg_changes: 0,
+                pg_in_tx: false,
+                pg_last_err: "",
+                pg_host: kboot_ddd::clip(host, 127),
+                pg_port: eff_port,
+                pg_user: kboot_ddd::clip(user, 63),
+                pg_pass: kboot_ddd::clip(password, 127),
+                pg_db: kboot_ddd::clip(database, 63),
+                mu: mu,
+                tx_depth: 0,
+                ..
+            };
+            slot_idx = i;
+            break;
+        }
+    }
+    orm_lock_release();
+    if slot_idx < 0 {
+        if mu != 0 { ffi::mutex_free(mu); }
+        net::close(sock);
+        return Db { .. }, kboot_ddd::err_infra("db_open_failed", "kboot_orm connection pool full (max 256)");
+    }
+    return Db { handle: (slot_idx + 1) as u64, driver: "postgres" }, kboot_ddd::ok_err();
+}
+
+fn db_open_url(url: const u8[:]) -> Db, kboot_ddd::DomainError {
+    if starts_with(url, "postgres://") || starts_with(url, "postgresql://") {
+        var host: u8[>..] = [];
+        var port: i32 = 5432;
+        var user: u8[>..] = [];
+        var pass: u8[>..] = [];
+        var dbname: u8[>..] = [];
+        if !pg_parse_url(url, host, port, user, pass, dbname) {
+            return Db { .. }, kboot_ddd::err_validation("url", "invalid postgresql connection URL");
+        }
+        return db_open_postgres(host[..], port, user[..], pass[..], dbname[..]);
+    }
+    if starts_with(url, "sqlite://") {
+        return db_open_sqlite(url[9..]);
+    }
+    if starts_with(url, "file:") {
+        return db_open_sqlite(url[5..]);
+    }
+    return db_open_sqlite(url);
+}
+
 fn db_close(db: Db&) {
     if db.handle != 0 {
         sqlite_close_raw(db.handle);
@@ -713,9 +1096,31 @@ fn db_query_rows_json(db: const Db&, sql: const u8[:], out: u8[>..]&) -> i64 {
     return sqlite_query_rows_json(db.handle, sql, out);
 }
 
-fn db_begin(db: const Db&) -> kboot_ddd::DomainError { return db_exec(db, "BEGIN IMMEDIATE;"); }
-fn db_commit(db: const Db&) -> kboot_ddd::DomainError { return db_exec(db, "COMMIT;"); }
-fn db_rollback(db: const Db&) -> kboot_ddd::DomainError { return db_exec(db, "ROLLBACK;"); }
+fn db_begin(db: const Db&) -> kboot_ddd::DomainError {
+    if sqlite_tx_begin_raw(db.handle) != SQLITE_OK {
+        var msg: u8[>..] = [];
+        let _ = sqlite_errmsg(db.handle, msg);
+        return kboot_ddd::err_infra("db_begin_failed", if msg.len > 0 { msg[..] } else { "BEGIN IMMEDIATE failed" });
+    }
+    return kboot_ddd::ok_err();
+}
+
+fn db_commit(db: const Db&) -> kboot_ddd::DomainError {
+    var msg: u8[>..] = [];
+    if sqlite_tx_commit_with_err(db.handle, msg) != SQLITE_OK {
+        return kboot_ddd::err_infra("db_commit_failed", if msg.len > 0 { msg[..] } else { "COMMIT failed" });
+    }
+    return kboot_ddd::ok_err();
+}
+
+fn db_rollback(db: const Db&) -> kboot_ddd::DomainError {
+    if sqlite_tx_rollback_raw(db.handle) != SQLITE_OK {
+        var msg: u8[>..] = [];
+        let _ = sqlite_errmsg(db.handle, msg);
+        return kboot_ddd::err_infra("db_rollback_failed", if msg.len > 0 { msg[..] } else { "ROLLBACK failed" });
+    }
+    return kboot_ddd::ok_err();
+}
 
 // Enterprise SQL identifier validator (strict [A-Za-z_][A-Za-z0-9_]*, blocks SQL injection in DDL/Savepoints).
 fn is_safe_sql_ident(name: const u8[:]) -> bool {
@@ -730,26 +1135,43 @@ fn is_safe_sql_ident(name: const u8[:]) -> bool {
     return true;
 }
 
-// Nested ACID transactions via SQLite Savepoints.
+// Nested ACID transactions via Savepoints (supports both SQLite and PostgreSQL).
 fn db_savepoint(db: const Db&, name: const u8[:]) -> kboot_ddd::DomainError {
     if !is_safe_sql_ident(name) { return kboot_ddd::err_validation("savepoint", "invalid SQL savepoint identifier"); }
+    if !orm_conn_active(db.handle) { return kboot_ddd::err_infra("db_closed", "database closed"); }
     var sql: u8[>..] = [];
     format(sql, "SAVEPOINT ", name, ";");
-    return db_exec(db, sql[..]);
+    let ex = db_exec(db, sql[..]);
+    if kboot_ddd::is_err(ex) { return kboot_ddd::err_infra("savepoint_failed", ex.message[..]); }
+    let idx = (db.handle - 1) as i64;
+    if !orm_in_autocommit(db.handle) && g_orm_pool[idx].tx_depth == 0 {
+        g_orm_pool[idx].tx_depth = 1;
+    }
+    return kboot_ddd::ok_err();
 }
 
 fn db_release_savepoint(db: const Db&, name: const u8[:]) -> kboot_ddd::DomainError {
     if !is_safe_sql_ident(name) { return kboot_ddd::err_validation("savepoint", "invalid SQL savepoint identifier"); }
+    if !orm_conn_active(db.handle) { return kboot_ddd::err_infra("db_closed", "database closed"); }
     var sql: u8[>..] = [];
     format(sql, "RELEASE SAVEPOINT ", name, ";");
-    return db_exec(db, sql[..]);
+    let ex = db_exec(db, sql[..]);
+    if kboot_ddd::is_err(ex) { return kboot_ddd::err_infra("savepoint_release_failed", ex.message[..]); }
+    let idx = (db.handle - 1) as i64;
+    if orm_in_autocommit(db.handle) {
+        g_orm_pool[idx].tx_depth = 0;
+    }
+    return kboot_ddd::ok_err();
 }
 
 fn db_rollback_to(db: const Db&, name: const u8[:]) -> kboot_ddd::DomainError {
     if !is_safe_sql_ident(name) { return kboot_ddd::err_validation("savepoint", "invalid SQL savepoint identifier"); }
+    if !orm_conn_active(db.handle) { return kboot_ddd::err_infra("db_closed", "database closed"); }
     var sql: u8[>..] = [];
     format(sql, "ROLLBACK TO SAVEPOINT ", name, ";");
-    return db_exec(db, sql[..]);
+    let ex = db_exec(db, sql[..]);
+    if kboot_ddd::is_err(ex) { return kboot_ddd::err_infra("savepoint_rollback_failed", ex.message[..]); }
+    return kboot_ddd::ok_err();
 }
 
 fn stmt_text(stmt: u64, col: i32, out: u8[>..]&) {
@@ -777,6 +1199,9 @@ fn db_cache_misses(db: const Db&) -> i64 {
 // Optimistic Concurrency Control CAS update for DDD Aggregate tables having (id, version).
 // Atomically advances version from `meta.loaded_version` -> `meta.version` ONLY if unchanged.
 fn db_cas_version(db: const Db&, table: const u8[:], meta: kboot_ddd::AggregateMeta&) -> kboot_ddd::DomainError {
+    if !is_safe_sql_ident(table) {
+        return kboot_ddd::err_validation("table", "invalid SQL table identifier");
+    }
     if meta.version <= meta.loaded_version {
         return kboot_ddd::err_invariant("version_not_incremented", "aggregate version must be touched before CAS persist");
     }
@@ -796,26 +1221,17 @@ fn db_cas_version(db: const Db&, table: const u8[:], meta: kboot_ddd::AggregateM
     if sqlite_changes(db.handle) == 0 {
         return kboot_ddd::err_concurrency("aggregate was modified concurrently (CAS version mismatch)");
     }
-    kboot_ddd::aggregate_mark_persisted(meta);
+    // Only advance loaded_version immediately in autocommit mode (covers both BEGIN and top-level SAVEPOINT);
+    // inside explicit transactions callers advance via aggregate_mark_persisted(meta) after db_commit succeeds.
+    if orm_conn_active(db.handle) && orm_in_autocommit(db.handle) {
+        kboot_ddd::aggregate_mark_persisted(meta);
+    }
     return kboot_ddd::ok_err();
 }
 
 // Execute a SELECT statement and serialize all rows as a JSON array.
 fn query_json_array(stmt: u64, out: u8[>..]&) -> i64 {
-    out.push('[');
-    var count: i64 = 0;
-    loop {
-        let rc = sqlite_step(stmt);
-        if rc == SQLITE_ROW {
-            if count > 0 { out.push(','); }
-            row_to_json(stmt, out);
-            count += 1;
-        } else {
-            break;
-        }
-    }
-    out.push(']');
-    return count;
+    return sqlite_rows_json(stmt, out);
 }
 
 // ---------------------------------------------------------------------------
@@ -853,6 +1269,7 @@ fn create_table_sql<T>(out: u8[>..]&) {
 struct WhereClause {
     column: u8[..63] = "",
     op: u8[..15] = "=",
+    kind: i32 = 0, // 0=comparison, 1=IN list, 2=empty-IN FALSE sentinel
     param_idx: i64 = 0,
     param_count: i64 = 1,
     is_int: bool = false,
@@ -866,6 +1283,7 @@ root struct QueryBuilder {
     order_desc: bool = false,
     limit_val: i64 = -1,
     offset_val: i64 = -1,
+    has_overflow_ident: bool = false,
     wheres: WhereClause[>..<] = [],
     binds_off: i64[>..<] = [],
     binds_len: i64[>..<] = [],
@@ -873,6 +1291,7 @@ root struct QueryBuilder {
 }
 
 fn qb_from(qb: QueryBuilder&, table: const u8[:]) {
+    qb.has_overflow_ident = table.len > 63;
     qb.table = kboot_ddd::clip(table, 63);
     qb.columns = "*";
     qb.order_col = "";
@@ -886,10 +1305,12 @@ fn qb_from(qb: QueryBuilder&, table: const u8[:]) {
 }
 
 fn qb_select(qb: QueryBuilder&, cols: const u8[:]) {
+    if cols.len > 255 { qb.has_overflow_ident = true; }
     qb.columns = kboot_ddd::clip(cols, 255);
 }
 
 fn qb_where(qb: QueryBuilder&, col: const u8[:], op: const u8[:], val: const u8[:]) {
+    if col.len > 63 || op.len > 15 { qb.has_overflow_ident = true; }
     let idx = qb.binds_off.len;
     qb.binds_off.push(qb.binds_arena.len);
     qb.binds_len.push(val.len);
@@ -897,6 +1318,7 @@ fn qb_where(qb: QueryBuilder&, col: const u8[:], op: const u8[:], val: const u8[
     qb.wheres.push(WhereClause {
         column: kboot_ddd::clip(col, 63),
         op: kboot_ddd::clip(op, 15),
+        kind: 0,
         param_idx: idx,
         param_count: 1,
         is_int: false,
@@ -905,9 +1327,11 @@ fn qb_where(qb: QueryBuilder&, col: const u8[:], op: const u8[:], val: const u8[
 }
 
 fn qb_where_int(qb: QueryBuilder&, col: const u8[:], op: const u8[:], val: i64) {
+    if col.len > 63 || op.len > 15 { qb.has_overflow_ident = true; }
     qb.wheres.push(WhereClause {
         column: kboot_ddd::clip(col, 63),
         op: kboot_ddd::clip(op, 15),
+        kind: 0,
         param_idx: -1,
         param_count: 1,
         is_int: true,
@@ -917,6 +1341,7 @@ fn qb_where_int(qb: QueryBuilder&, col: const u8[:], op: const u8[:], val: i64) 
 
 // Parameterized `col IN (?, ?, ...)` clause from comma-separated values.
 fn qb_where_in(qb: QueryBuilder&, col: const u8[:], csv_vals: const u8[:]) {
+    if col.len > 63 { qb.has_overflow_ident = true; }
     let start_idx = qb.binds_off.len;
     var count: i64 = 0;
     var pos: i64 = 0;
@@ -933,10 +1358,22 @@ fn qb_where_in(qb: QueryBuilder&, col: const u8[:], csv_vals: const u8[:]) {
         if comma < 0 { break; }
         pos = end + 1;
     }
-    if count == 0 { return; }
+    if count == 0 {
+        qb.wheres.push(WhereClause {
+            column: kboot_ddd::clip(col, 63),
+            op: "",
+            kind: 2,
+            param_idx: -1,
+            param_count: 0,
+            is_int: false,
+            int_val: 0,
+        });
+        return;
+    }
     qb.wheres.push(WhereClause {
         column: kboot_ddd::clip(col, 63),
         op: "IN",
+        kind: 1,
         param_idx: start_idx,
         param_count: count,
         is_int: false,
@@ -945,6 +1382,7 @@ fn qb_where_in(qb: QueryBuilder&, col: const u8[:], csv_vals: const u8[:]) {
 }
 
 fn qb_order_by(qb: QueryBuilder&, col: const u8[:], desc: bool) {
+    if col.len > 63 { qb.has_overflow_ident = true; }
     qb.order_col = kboot_ddd::clip(col, 63);
     qb.order_desc = desc;
 }
@@ -952,13 +1390,118 @@ fn qb_order_by(qb: QueryBuilder&, col: const u8[:], desc: bool) {
 fn qb_limit(qb: QueryBuilder&, n: i64) { qb.limit_val = n; }
 fn qb_offset(qb: QueryBuilder&, n: i64) { qb.offset_val = n; }
 
+fn is_safe_sql_op(op: const u8[:]) -> bool {
+    return op == "=" || op == "!=" || op == "<>" ||
+           op == "<" || op == "<=" || op == ">" || op == ">=" ||
+           op == "LIKE" || op == "NOT LIKE";
+}
+
+fn is_safe_sql_alias(alias: const u8[:]) -> bool {
+    if alias.len >= 3 && alias[0] == '"' && alias[alias.len - 1] == '"' {
+        return is_safe_sql_ident(alias[1..alias.len - 1]);
+    }
+    return is_safe_sql_ident(alias);
+}
+
+fn is_safe_sql_col_expr(expr: const u8[:]) -> bool {
+    if is_safe_sql_ident(expr) { return true; }
+    // Safe non-negative integer literal (e.g. `1 AS can_manage`)
+    var all_digits = expr.len > 0 && expr.len <= 18;
+    for c in expr {
+        if c < '0' || c > '9' { all_digits = false; break; }
+    }
+    if all_digits { return true; }
+    // Safe single-quoted enum/tag literal (e.g. `'action' AS kind`, `'workspace_file' AS source_type`)
+    if expr.len >= 2 && expr.len <= 64 && expr[0] == '\'' && expr[expr.len - 1] == '\'' {
+        for i in 1..expr.len - 1 {
+            let c = expr[i];
+            let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                     c == '_' || c == '-' || c == '.';
+            if !ok { return false; }
+        }
+        return true;
+    }
+    // Safe allowlisted single-arg scalar/aggregate function (e.g. `LENGTH(content)`)
+    let lp = find(expr, "(");
+    if lp > 0 && expr[expr.len - 1] == ')' {
+        let fname = expr[..lp];
+        let arg = trim(expr[lp + 1..expr.len - 1]);
+        let fn_ok = fname == "LENGTH" || fname == "LOWER" || fname == "UPPER" ||
+                    fname == "COUNT" || fname == "MAX" || fname == "MIN" || fname == "SUM";
+        if fn_ok && (is_safe_sql_ident(arg) || (fname == "COUNT" && arg == "*")) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn is_safe_sql_col_list(cols: const u8[:]) -> bool {
+    let t = trim(cols);
+    if t.len == 0 { return false; }
+    if t == "*" { return true; }
+    var pos: i64 = 0;
+    while pos <= t.len {
+        let comma = find(t[pos..], ",");
+        let end = if comma < 0 { t.len } else { pos + comma };
+        let col = trim(t[pos..end]);
+        let as_pos = find(col, " AS ");
+        if as_pos > 0 {
+            if !is_safe_sql_col_expr(trim(col[..as_pos])) || !is_safe_sql_alias(trim(col[as_pos + 4..])) { return false; }
+        } else if !is_safe_sql_col_expr(col) {
+            return false;
+        }
+        if comma < 0 { break; }
+        pos = end + 1;
+    }
+    return true;
+}
+
+fn qb_validate(qb: const QueryBuilder&) -> kboot_ddd::DomainError {
+    if qb.has_overflow_ident {
+        return kboot_ddd::err_validation("identifier", "SQL identifier exceeded maximum length");
+    }
+    if !is_safe_sql_ident(qb.table[..]) {
+        return kboot_ddd::err_validation("table", "invalid SQL table identifier");
+    }
+    if !is_safe_sql_col_list(qb.columns[..]) {
+        return kboot_ddd::err_validation("columns", "invalid SQL column list");
+    }
+    if qb.order_col.len > 0 && !is_safe_sql_ident(qb.order_col[..]) {
+        return kboot_ddd::err_validation("order_col", "invalid SQL order column identifier");
+    }
+    for i in qb.wheres.len {
+        let w = qb.wheres[i];
+        if w.kind == 2 {
+            if !is_safe_sql_ident(w.column[..]) {
+                return kboot_ddd::err_validation("column", "invalid SQL column identifier");
+            }
+            continue;
+        }
+        if w.kind == 1 {
+            if w.param_count <= 0 || !is_safe_sql_ident(w.column[..]) {
+                return kboot_ddd::err_validation("column", "invalid SQL IN clause");
+            }
+            continue;
+        }
+        if !is_safe_sql_op(w.op[..]) {
+            return kboot_ddd::err_validation("op", "invalid SQL comparison operator");
+        }
+        if !is_safe_sql_ident(w.column[..]) {
+            return kboot_ddd::err_validation("column", "invalid SQL column identifier");
+        }
+    }
+    return kboot_ddd::ok_err();
+}
+
 fn qb_append_where_sql(qb: const QueryBuilder&, sql_out: u8[>..]&) {
     if qb.wheres.len == 0 { return; }
     sql_out.append(" WHERE ");
     for i in qb.wheres.len {
         if i > 0 { sql_out.append(" AND "); }
         let w = qb.wheres[i];
-        if w.op[..] == "IN" {
+        if w.kind == 2 {
+            sql_out.append("1 = 0");
+        } else if w.kind == 1 {
             format(sql_out, w.column[..], " IN (");
             for j in w.param_count {
                 if j > 0 { sql_out.append(", "); }
@@ -975,6 +1518,7 @@ fn qb_bind_all(stmt: u64, qb: const QueryBuilder&) {
     var bind_pos: i32 = 1;
     for i in qb.wheres.len {
         let w = qb.wheres[i];
+        if w.kind == 2 { continue; }
         if w.is_int {
             let _ = sqlite_bind_int(stmt, bind_pos, w.int_val);
             bind_pos += 1;
@@ -991,16 +1535,23 @@ fn qb_bind_all(stmt: u64, qb: const QueryBuilder&) {
 }
 
 fn qb_build_select(qb: const QueryBuilder&, sql_out: u8[>..]&) {
+    if kboot_ddd::is_err(qb_validate(qb)) { return; }
     format(sql_out, "SELECT ", qb.columns[..], " FROM ", qb.table[..]);
     qb_append_where_sql(qb, sql_out);
     if qb.order_col.len > 0 {
         format(sql_out, " ORDER BY ", qb.order_col[..], if qb.order_desc { " DESC" } else { " ASC" });
     }
-    if qb.limit_val >= 0 { format(sql_out, " LIMIT ", qb.limit_val); }
+    if qb.limit_val >= 0 {
+        format(sql_out, " LIMIT ", qb.limit_val);
+    } else if qb.offset_val >= 0 {
+        sql_out.append(" LIMIT -1");
+    }
     if qb.offset_val >= 0 { format(sql_out, " OFFSET ", qb.offset_val); }
 }
 
 fn qb_exec_json(db: const Db&, qb: const QueryBuilder&, json_out: u8[>..]&) -> i64, kboot_ddd::DomainError {
+    let ev = qb_validate(qb);
+    if kboot_ddd::is_err(ev) { return 0, ev; }
     var sql: u8[>..] = [];
     qb_build_select(qb, sql);
     let stmt, err = db_prepare(db, sql[..]);
@@ -1008,10 +1559,13 @@ fn qb_exec_json(db: const Db&, qb: const QueryBuilder&, json_out: u8[>..]&) -> i
     defer sqlite_finalize(stmt);
     qb_bind_all(stmt, qb);
     let count = query_json_array(stmt, json_out);
+    if count < 0 { return 0, kboot_ddd::err_infra("qb_query_failed", "query execution failed"); }
     return count, kboot_ddd::ok_err();
 }
 
 fn qb_count(db: const Db&, qb: const QueryBuilder&) -> i64, kboot_ddd::DomainError {
+    let ev = qb_validate(qb);
+    if kboot_ddd::is_err(ev) { return 0, ev; }
     var sql: u8[>..] = [];
     format(sql, "SELECT COUNT(*) FROM ", qb.table[..]);
     qb_append_where_sql(qb, sql);
@@ -1019,13 +1573,17 @@ fn qb_count(db: const Db&, qb: const QueryBuilder&) -> i64, kboot_ddd::DomainErr
     if kboot_ddd::is_err(err) { return 0, err; }
     defer sqlite_finalize(stmt);
     qb_bind_all(stmt, qb);
-    if sqlite_step(stmt) == SQLITE_ROW {
+    let rc = sqlite_step(stmt);
+    if rc == SQLITE_ROW {
         return sqlite_col_int(stmt, 0), kboot_ddd::ok_err();
     }
+    if rc != SQLITE_DONE { return 0, kboot_ddd::err_infra("qb_count_failed", "count query failed"); }
     return 0, kboot_ddd::ok_err();
 }
 
 fn qb_first_json(db: const Db&, qb: const QueryBuilder&, json_out: u8[>..]&) -> bool, kboot_ddd::DomainError {
+    let ev = qb_validate(qb);
+    if kboot_ddd::is_err(ev) { return false, ev; }
     var sql: u8[>..] = [];
     format(sql, "SELECT ", qb.columns[..], " FROM ", qb.table[..]);
     qb_append_where_sql(qb, sql);
@@ -1037,14 +1595,18 @@ fn qb_first_json(db: const Db&, qb: const QueryBuilder&, json_out: u8[>..]&) -> 
     if kboot_ddd::is_err(err) { return false, err; }
     defer sqlite_finalize(stmt);
     qb_bind_all(stmt, qb);
-    if sqlite_step(stmt) == SQLITE_ROW {
+    let rc = sqlite_step(stmt);
+    if rc == SQLITE_ROW {
         row_to_json(stmt, json_out);
         return true, kboot_ddd::ok_err();
     }
+    if rc != SQLITE_DONE { return false, kboot_ddd::err_infra("qb_first_failed", "first-row query failed"); }
     return false, kboot_ddd::ok_err();
 }
 
 fn qb_delete(db: const Db&, qb: const QueryBuilder&) -> i64, kboot_ddd::DomainError {
+    let ev = qb_validate(qb);
+    if kboot_ddd::is_err(ev) { return 0, ev; }
     var sql: u8[>..] = [];
     format(sql, "DELETE FROM ", qb.table[..]);
     qb_append_where_sql(qb, sql);
@@ -1066,6 +1628,9 @@ fn qb_paginate_json(db: const Db&, qb: QueryBuilder&, page: i64, per_page: i64,
     let total, ec = qb_count(db, qb);
     if kboot_ddd::is_err(ec) { return 0, ec; }
     let last_page = if total <= 0 { 1 } else { (total + pp - 1) / pp };
+    if (p - 1) > (kboot_ddd::I64_MAX_VAL / pp) {
+        return 0, kboot_ddd::err_validation("page", "pagination offset overflow");
+    }
     qb.limit_val = pp;
     qb.offset_val = (p - 1) * pp;
 
@@ -1085,22 +1650,22 @@ fn init_framework_tables(db: const Db&) -> kboot_ddd::DomainError {
         CREATE TABLE IF NOT EXISTS _kboot_migrations (
             version TEXT PRIMARY KEY,
             name TEXT NOT NULL,
-            applied_at_ms INTEGER NOT NULL
+            applied_at_ms BIGINT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS _kboot_outbox (
             event_id TEXT PRIMARY KEY,
             event_type TEXT NOT NULL,
             aggregate_type TEXT NOT NULL,
             aggregate_id TEXT NOT NULL,
-            aggregate_version INTEGER NOT NULL,
+            aggregate_version BIGINT NOT NULL,
             correlation_id TEXT NOT NULL,
             payload_json TEXT NOT NULL,
             status TEXT NOT NULL DEFAULT 'pending',
-            attempts INTEGER NOT NULL DEFAULT 0,
-            lease_epoch INTEGER NOT NULL DEFAULT 0,
-            lease_expires_at_ms INTEGER NOT NULL DEFAULT 0,
-            available_at_ms INTEGER NOT NULL DEFAULT 0,
-            created_at_ms INTEGER NOT NULL
+            attempts BIGINT NOT NULL DEFAULT 0,
+            lease_epoch BIGINT NOT NULL DEFAULT 0,
+            lease_expires_at_ms BIGINT NOT NULL DEFAULT 0,
+            available_at_ms BIGINT NOT NULL DEFAULT 0,
+            created_at_ms BIGINT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_kboot_outbox_status ON _kboot_outbox(status, available_at_ms, created_at_ms);
         """);
@@ -1119,10 +1684,13 @@ fn migration_applied(db: const Db&, version: const u8[:]) -> bool {
 fn run_migration(db: const Db&, version: const u8[:], name: const u8[:], sql: const u8[:]) -> bool, kboot_ddd::DomainError {
     let e0 = init_framework_tables(db);
     if kboot_ddd::is_err(e0) { return false, e0; }
-    if migration_applied(db, version) { return false, kboot_ddd::ok_err(); }
 
     let eb = db_begin(db);
     if kboot_ddd::is_err(eb) { return false, eb; }
+    if migration_applied(db, version) {
+        let _ = db_rollback(db);
+        return false, kboot_ddd::ok_err();
+    }
     let ex = db_exec(db, sql);
     if kboot_ddd::is_err(ex) {
         let _ = db_rollback(db);
@@ -1160,39 +1728,84 @@ fn run_migration_checked(db: const Db&, version: const u8[:], name: const u8[:],
         """);
     if kboot_ddd::is_err(e_tbl) { return false, e_tbl; }
 
+    // Check applied status & checksum, or apply migration + checksum atomically in one transaction
+    let eb = db_begin(db);
+    if kboot_ddd::is_err(eb) { return false, eb; }
     if migration_applied(db, version) {
         let sel, es = db_prepare(db, "SELECT checksum FROM _kboot_migration_checksums WHERE version = ? LIMIT 1");
-        if !kboot_ddd::is_err(es) {
-            defer sqlite_finalize(sel);
-            let _ = sqlite_bind_text(sel, 1, version);
-            if sqlite_step(sel) == SQLITE_ROW {
-                var recorded: u8[>..] = [];
-                let _ = sqlite_col_text(sel, 0, recorded);
-                if recorded[..] != checksum {
-                    return false, kboot_ddd::err_invariant("migration_checksum_drift",
-                        "applied migration checksum changed; refuse to boot with drifted schema");
-                }
+        if kboot_ddd::is_err(es) {
+            let _ = db_rollback(db);
+            return false, es;
+        }
+        let _ = sqlite_bind_text(sel, 1, version);
+        let src = sqlite_step(sel);
+        var recorded: u8[>..] = [];
+        if src == SQLITE_ROW {
+            let _ = sqlite_col_text(sel, 0, recorded);
+        }
+        sqlite_finalize(sel);
+        let _ = db_rollback(db);
+        if src != SQLITE_ROW {
+            if checksum.len > 0 {
+                return false, kboot_ddd::err_invariant("migration_checksum_missing",
+                    "applied migration has no recorded checksum; refuse to boot with unverified schema");
             }
+            return false, kboot_ddd::ok_err();
+        }
+        if recorded[..] != checksum {
+            return false, kboot_ddd::err_invariant("migration_checksum_drift",
+                "applied migration checksum changed; refuse to boot with drifted schema");
         }
         return false, kboot_ddd::ok_err();
     }
-    let applied, em = run_migration(db, version, name, sql);
-    if kboot_ddd::is_err(em) { return false, em; }
+    let ex = db_exec(db, sql);
+    if kboot_ddd::is_err(ex) {
+        let _ = db_rollback(db);
+        return false, ex;
+    }
+    let mstmt, emp = db_prepare(db, "INSERT INTO _kboot_migrations (version, name, applied_at_ms) VALUES (?, ?, ?)");
+    if kboot_ddd::is_err(emp) {
+        let _ = db_rollback(db);
+        return false, emp;
+    }
+    let _ = sqlite_bind_text(mstmt, 1, version);
+    let _ = sqlite_bind_text(mstmt, 2, name);
+    let _ = sqlite_bind_int(mstmt, 3, kboot_ddd::now_ms());
+    let mrc = sqlite_step(mstmt);
+    sqlite_finalize(mstmt);
+    if mrc != SQLITE_DONE {
+        let _ = db_rollback(db);
+        return false, kboot_ddd::err_infra("migration_record_failed", "failed to record migration version");
+    }
     let ins, ei = db_prepare(db,
-        "INSERT OR REPLACE INTO _kboot_migration_checksums (version, checksum) VALUES (?, ?)");
-    if kboot_ddd::is_err(ei) { return applied, ei; }
+        "INSERT INTO _kboot_migration_checksums (version, checksum) VALUES (?, ?) ON CONFLICT(version) DO UPDATE SET checksum = excluded.checksum");
+    if kboot_ddd::is_err(ei) {
+        let _ = db_rollback(db);
+        return false, ei;
+    }
     let _ = sqlite_bind_text(ins, 1, version);
     let _ = sqlite_bind_text(ins, 2, checksum);
-    let _ = sqlite_step(ins);
+    let crc = sqlite_step(ins);
     sqlite_finalize(ins);
-    return applied, kboot_ddd::ok_err();
+    if crc != SQLITE_DONE {
+        let _ = db_rollback(db);
+        return false, kboot_ddd::err_infra("migration_checksum_failed", "failed to record migration checksum");
+    }
+    let ec = db_commit(db);
+    if kboot_ddd::is_err(ec) {
+        return false, ec;
+    }
+    return true, kboot_ddd::ok_err();
 }
 
 // Roll back an applied versioned migration atomically using `down_sql`. Returns true if rolled back.
 fn rollback_migration(db: const Db&, version: const u8[:], down_sql: const u8[:]) -> bool, kboot_ddd::DomainError {
-    if !migration_applied(db, version) { return false, kboot_ddd::ok_err(); }
     let eb = db_begin(db);
     if kboot_ddd::is_err(eb) { return false, eb; }
+    if !migration_applied(db, version) {
+        let _ = db_rollback(db);
+        return false, kboot_ddd::ok_err();
+    }
     if down_sql.len > 0 {
         let ex = db_exec(db, down_sql);
         if kboot_ddd::is_err(ex) {
@@ -1212,8 +1825,17 @@ fn rollback_migration(db: const Db&, version: const u8[:], down_sql: const u8[:]
         let _ = db_rollback(db);
         return false, kboot_ddd::err_infra("migration_rollback_failed", "failed removing migration record");
     }
+    let cdel, ecd = db_prepare(db, "DELETE FROM _kboot_migration_checksums WHERE version = ?");
+    if !kboot_ddd::is_err(ecd) {
+        let _ = sqlite_bind_text(cdel, 1, version);
+        let _ = sqlite_step(cdel);
+        sqlite_finalize(cdel);
+    }
     let ec = db_commit(db);
-    return !kboot_ddd::is_err(ec), ec;
+    if kboot_ddd::is_err(ec) {
+        return false, ec;
+    }
+    return true, kboot_ddd::ok_err();
 }
 
 fn list_migrations_json(db: const Db&, out: u8[>..]&) -> i64, kboot_ddd::DomainError {
@@ -1225,6 +1847,13 @@ fn list_migrations_json(db: const Db&, out: u8[>..]&) -> i64, kboot_ddd::DomainE
 
 // Persist all domain events staged in a DDD UnitOfWork into _kboot_outbox inside the current transaction.
 fn flush_uow_outbox(db: const Db&, uow: const kboot_ddd::UnitOfWork&) -> i64, kboot_ddd::DomainError {
+    let is_active = match uow.state { Active => true, _ => false };
+    if !is_active {
+        return 0, kboot_ddd::err_invariant("uow_not_active", "unit of work must be active to flush outbox");
+    }
+    if !orm_conn_active(db.handle) || orm_in_autocommit(db.handle) {
+        return 0, kboot_ddd::err_invariant("no_active_tx", "flush_uow_outbox must run inside an active database transaction");
+    }
     if uow.outbox_records.len == 0 { return 0, kboot_ddd::ok_err(); }
     let stmt, err = db_prepare(db, """
         INSERT INTO _kboot_outbox
@@ -1271,33 +1900,89 @@ struct ClaimedOutboxEvent {
 }
 
 // Reclaim outbox rows whose relay worker crashed before completing its lease.
-fn outbox_reclaim_expired(db: const Db&, now_ms: i64) -> i64, kboot_ddd::DomainError {
+// Dead-letters poison-pill events that reached `max_attempts` atomically inside one transaction.
+fn outbox_reclaim_expired_with_max(db: const Db&, now_ms: i64, max_attempts: i64) -> i64, kboot_ddd::DomainError {
+    let lim = if max_attempts > 0 { max_attempts } else { 10 };
+    let eb = db_begin(db);
+    if kboot_ddd::is_err(eb) { return 0, eb; }
+
+    let dl, edl = db_prepare(db, """
+        UPDATE _kboot_outbox
+        SET status = 'dead_letter', lease_expires_at_ms = 0
+        WHERE status = 'publishing' AND lease_expires_at_ms > 0 AND lease_expires_at_ms <= ? AND attempts >= ?
+        """);
+    if kboot_ddd::is_err(edl) {
+        let _ = db_rollback(db);
+        return 0, edl;
+    }
+    let _ = sqlite_bind_int(dl, 1, now_ms);
+    let _ = sqlite_bind_int(dl, 2, lim);
+    let rc_dl = sqlite_step(dl);
+    sqlite_finalize(dl);
+    if rc_dl != SQLITE_DONE {
+        let _ = db_rollback(db);
+        return 0, kboot_ddd::err_infra("outbox_reclaim_failed", "failed dead-lettering expired poison outbox events");
+    }
+    let dead_cnt = sqlite_changes(db.handle);
     let stmt, err = db_prepare(db, """
         UPDATE _kboot_outbox
         SET status = 'pending', lease_expires_at_ms = 0
-        WHERE status = 'publishing' AND lease_expires_at_ms > 0 AND lease_expires_at_ms <= ?
+        WHERE status = 'publishing' AND lease_expires_at_ms > 0 AND lease_expires_at_ms <= ? AND attempts < ?
         """);
-    if kboot_ddd::is_err(err) { return 0, err; }
+    if kboot_ddd::is_err(err) {
+        let _ = db_rollback(db);
+        return 0, err;
+    }
     let _ = sqlite_bind_int(stmt, 1, now_ms);
+    let _ = sqlite_bind_int(stmt, 2, lim);
     let rc = sqlite_step(stmt);
     sqlite_finalize(stmt);
     if rc != SQLITE_DONE {
+        let _ = db_rollback(db);
         return 0, kboot_ddd::err_infra("outbox_reclaim_failed", "failed reclaiming expired outbox leases");
     }
-    return sqlite_changes(db.handle), kboot_ddd::ok_err();
+    let reclaimed = dead_cnt + sqlite_changes(db.handle);
+    let ec = db_commit(db);
+    if kboot_ddd::is_err(ec) { return 0, ec; }
+    return reclaimed, kboot_ddd::ok_err();
 }
 
-// Atomically claim the next due pending outbox event with a monotonic lease_epoch fence.
-fn outbox_claim_next(db: const Db&, now_ms: i64, lease_ms: i64,
-                     out_ev: ClaimedOutboxEvent&, payload_out: u8[>..]&) -> bool, kboot_ddd::DomainError {
+fn outbox_reclaim_expired(db: const Db&, now_ms: i64) -> i64, kboot_ddd::DomainError {
+    return outbox_reclaim_expired_with_max(db, now_ms, 10);
+}
+
+// Atomically claim the next due pending outbox event with a monotonic lease_epoch fence and bounded max_attempts.
+fn outbox_claim_next_bounded(db: const Db&, now_ms: i64, lease_ms: i64, max_attempts: i64,
+                             out_ev: ClaimedOutboxEvent&, payload_out: u8[>..]&) -> bool, kboot_ddd::DomainError {
+    if lease_ms <= 0 {
+        return false, kboot_ddd::err_validation("lease_ms", "outbox lease_ms must be positive");
+    }
+    let lim = if max_attempts > 0 { max_attempts } else { 10 };
+    let lease_exp = orm_sat_exp_ms(now_ms, lease_ms);
     let eb = db_begin(db);
     if kboot_ddd::is_err(eb) { return false, eb; }
+
+    // Sweep any pending rows already at/above this relay's max_attempts so mismatched reclaim thresholds never strand rows
+    let dlp, edlp = db_prepare(db,
+        "UPDATE _kboot_outbox SET status = 'dead_letter', lease_expires_at_ms = 0 WHERE status = 'pending' AND attempts >= ?");
+    if kboot_ddd::is_err(edlp) {
+        let _ = db_rollback(db);
+        return false, edlp;
+    }
+    let _ = sqlite_bind_int(dlp, 1, lim);
+    let rcdlp = sqlite_step(dlp);
+    sqlite_finalize(dlp);
+    if rcdlp != SQLITE_DONE {
+        let _ = db_rollback(db);
+        return false, kboot_ddd::err_infra("outbox_dead_letter_failed", "failed dead-lettering exhausted pending outbox events");
+    }
+    let swept_dead = sqlite_changes(db.handle);
 
     let sel, es = db_prepare(db, """
         SELECT event_id, event_type, aggregate_type, aggregate_id, aggregate_version,
                correlation_id, payload_json, attempts, lease_epoch
         FROM _kboot_outbox
-        WHERE status = 'pending' AND available_at_ms <= ?
+        WHERE status = 'pending' AND available_at_ms <= ? AND attempts < ?
         ORDER BY created_at_ms ASC, event_id ASC
         LIMIT 1
         """);
@@ -1306,10 +1991,21 @@ fn outbox_claim_next(db: const Db&, now_ms: i64, lease_ms: i64,
         return false, es;
     }
     let _ = sqlite_bind_int(sel, 1, now_ms);
-    if sqlite_step(sel) != SQLITE_ROW {
+    let _ = sqlite_bind_int(sel, 2, lim);
+    let src = sqlite_step(sel);
+    if src != SQLITE_ROW {
         sqlite_finalize(sel);
+        if src == SQLITE_DONE {
+            if swept_dead > 0 {
+                let ec_dl = db_commit(db);
+                if kboot_ddd::is_err(ec_dl) { return false, ec_dl; }
+            } else {
+                let _ = db_rollback(db);
+            }
+            return false, kboot_ddd::ok_err();
+        }
         let _ = db_rollback(db);
-        return false, kboot_ddd::ok_err();
+        return false, kboot_ddd::err_infra("outbox_select_failed", "failed selecting pending outbox event");
     }
 
     var eid: u8[>..] = []; stmt_text(sel, 0, eid);
@@ -1335,16 +2031,23 @@ fn outbox_claim_next(db: const Db&, now_ms: i64, lease_ms: i64,
     }
     let _ = sqlite_bind_int(upd, 1, next_attempts);
     let _ = sqlite_bind_int(upd, 2, next_epoch);
-    let _ = sqlite_bind_int(upd, 3, now_ms + lease_ms);
+    let _ = sqlite_bind_int(upd, 3, lease_exp);
     let _ = sqlite_bind_text(upd, 4, eid[..]);
     let _ = sqlite_bind_int(upd, 5, cur_epoch);
-    let _ = sqlite_step(upd);
+    let urc = sqlite_step(upd);
     sqlite_finalize(upd);
+    if urc != SQLITE_DONE {
+        let _ = db_rollback(db);
+        return false, kboot_ddd::err_infra("outbox_claim_failed", "failed claiming outbox event");
+    }
 
     let changed = sqlite_changes(db.handle);
     let ec = db_commit(db);
-    if kboot_ddd::is_err(ec) || changed == 0 {
+    if kboot_ddd::is_err(ec) {
         return false, ec;
+    }
+    if changed == 0 {
+        return false, kboot_ddd::ok_err();
     }
 
     out_ev = ClaimedOutboxEvent {
@@ -1358,6 +2061,11 @@ fn outbox_claim_next(db: const Db&, now_ms: i64, lease_ms: i64,
         lease_epoch: next_epoch,
     };
     return true, kboot_ddd::ok_err();
+}
+
+fn outbox_claim_next(db: const Db&, now_ms: i64, lease_ms: i64,
+                     out_ev: ClaimedOutboxEvent&, payload_out: u8[>..]&) -> bool, kboot_ddd::DomainError {
+    return outbox_claim_next_bounded(db, now_ms, lease_ms, 10, out_ev, payload_out);
 }
 
 // Mark an outbox event published ONLY if caller still owns its fenced lease_epoch.
@@ -1381,9 +2089,10 @@ fn outbox_mark_published(db: const Db&, ev: ClaimedOutboxEvent) -> bool, kboot_d
 // Fail an outbox publish attempt (fenced by lease_epoch): retries with backoff or dead-letters.
 fn outbox_mark_failed(db: const Db&, ev: ClaimedOutboxEvent, max_attempts: i64,
                       now_ms: i64, backoff_ms: i64) -> bool, kboot_ddd::DomainError {
-    let dead = ev.attempts >= max_attempts;
+    let eff_max = if max_attempts > 0 { max_attempts } else { 10 };
+    let dead = ev.attempts >= eff_max;
     let next_status = if dead { "dead_letter" } else { "pending" };
-    let next_avail = if dead { 0 } else { now_ms + backoff_ms };
+    let next_avail = if dead { 0 } else if backoff_ms > 0 { orm_sat_exp_ms(now_ms, backoff_ms) } else { now_ms };
     let stmt, err = db_prepare(db, """
         UPDATE _kboot_outbox
         SET status = ?, lease_expires_at_ms = 0, available_at_ms = ?
@@ -1411,8 +2120,14 @@ fn outbox_count_status(db: const Db&, status: const u8[:]) -> i64 {
 }
 
 // ---------------------------------------------------------------------------
-// Pure-K PostgreSQL Wire Protocol v3 Driver (Startup + Auth + Simple Query)
+// Pure-K PostgreSQL Wire Protocol v3 Driver
+// (Startup + Cleartext & SCRAM-SHA-256 Auth + Simple Query + Parameterized Extended Query)
 // ---------------------------------------------------------------------------
+
+fn pg_be16(out: u8[>..]&, v: i64) {
+    out.push(((v >> 8) & 0xFF) as! u8);
+    out.push((v & 0xFF) as! u8);
+}
 
 fn pg_be32(out: u8[>..]&, v: i64) {
     out.push(((v >> 24) & 0xFF) as! u8);
@@ -1426,8 +2141,214 @@ fn pg_read_be32(data: const u8[:], at: i64) -> i64 {
            ((data[at + 2] as i64) << 8) | data[at + 3];
 }
 
+fn pg_has_nul(s: const u8[:]) -> bool {
+    for c in s { if c == 0 { return true; } }
+    return false;
+}
+
+let PG_SHA256_K: u32[64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+fn pg_sha256_block(h: u32[8]&, blk: const u8[:]) {
+    var w: u32[64] = [0; 64];
+    for i in 16 {
+        let j = i * 4;
+        w[i] = ((blk[j] as u32) << 24) | ((blk[j + 1] as u32) << 16) |
+               ((blk[j + 2] as u32) << 8) | blk[j + 3];
+    }
+    for i in 16..64 {
+        let s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        let s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    var a = h[0]; var b = h[1]; var c = h[2]; var d = h[3];
+    var e = h[4]; var f = h[5]; var g = h[6]; var hv = h[7];
+    for i in 64 {
+        let s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+        let ch = (e & f) ^ ((~e) & g);
+        let t1 = hv + s1 + ch + PG_SHA256_K[i] + w[i];
+        let s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let t2 = s0 + maj;
+        hv = g; g = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + t2;
+    }
+    h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+    h[4] += e; h[5] += f; h[6] += g; h[7] += hv;
+}
+
+fn pg_sha256(data: const u8[:]) -> u8[32] {
+    var h: u32[8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    var pos: i64 = 0;
+    while pos + 64 <= data.len {
+        pg_sha256_block(h, data[pos..pos + 64]);
+        pos += 64;
+    }
+    var buf: u8[64] = [0; 64];
+    var blen: i64 = 0;
+    while pos < data.len { buf[blen] = data[pos]; blen += 1; pos += 1; }
+    buf[blen] = 0x80; blen += 1;
+    if blen > 56 {
+        while blen < 64 { buf[blen] = 0; blen += 1; }
+        pg_sha256_block(h, buf[..]);
+        blen = 0;
+    }
+    while blen < 56 { buf[blen] = 0; blen += 1; }
+    let bits = (data.len as u64) * 8;
+    for i in 8 { buf[56 + i] = ((bits >> (((7 - i) * 8) as u64)) & 0xFF) as! u8; }
+    pg_sha256_block(h, buf[..]);
+    var out: u8[32] = [0; 32];
+    for i in 8 {
+        let v = h[i];
+        out[i * 4] = ((v >> 24) & 0xFF) as! u8;
+        out[i * 4 + 1] = ((v >> 16) & 0xFF) as! u8;
+        out[i * 4 + 2] = ((v >> 8) & 0xFF) as! u8;
+        out[i * 4 + 3] = (v & 0xFF) as! u8;
+    }
+    return out;
+}
+
+fn pg_hmac_sha256(key: const u8[:], data: const u8[:]) -> u8[32] {
+    var kb: u8[64] = [0; 64];
+    if key.len > 64 {
+        let kh = pg_sha256(key);
+        for i in 32 { kb[i] = kh[i]; }
+    } else {
+        for i in key.len { kb[i] = key[i]; }
+    }
+    var mid: u8[32] = [0; 32];
+    if data.len <= 32 {
+        var inner_s: u8[96] = [0; 96];
+        for i in 64 { inner_s[i] = kb[i] ^ 0x36; }
+        for i in data.len { inner_s[64 + i] = data[i]; }
+        mid = pg_sha256(inner_s[..64 + data.len]);
+    } else {
+        var inner: u8[>..] = [];
+        for i in 64 { inner.push(kb[i] ^ 0x36); }
+        inner.append(data);
+        mid = pg_sha256(inner[..]);
+    }
+    var outer: u8[96] = [0; 96];
+    for i in 64 { outer[i] = kb[i] ^ 0x5c; }
+    for i in 32 { outer[64 + i] = mid[i]; }
+    return pg_sha256(outer[..]);
+}
+
+fn pg_ct_eq(a: const u8[:], b: const u8[:]) -> bool {
+    if a.len != b.len { return false; }
+    var diff: u8 = 0;
+    for i in a.len { diff |= a[i] ^ b[i]; }
+    return diff == 0;
+}
+
+fn pg_pbkdf2_sha256(password: const u8[:], salt: const u8[:], iters: i64) -> u8[32] {
+    var msg: u8[>..] = [];
+    msg.append(salt);
+    msg.push(0); msg.push(0); msg.push(0); msg.push(1);
+    var u = pg_hmac_sha256(password, msg[..]);
+    var out = u;
+    var iter: i64 = 1;
+    while iter < iters {
+        u = pg_hmac_sha256(password, u[..]);
+        for i in 32 { out[i] ^= u[i]; }
+        iter += 1;
+    }
+    return out;
+}
+
+fn pg_scram_attr(msg: const u8[:], key: u8, val_out: u8[>..]&) -> bool {
+    val_out.clear();
+    var pos: i64 = 0;
+    while pos <= msg.len {
+        let comma = find(msg[pos..], ",");
+        let end = if comma < 0 { msg.len } else { pos + comma };
+        let part = msg[pos..end];
+        if part.len >= 2 && part[0] == key && part[1] == '=' {
+            val_out.append(part[2..]);
+            return true;
+        }
+        if comma < 0 { break; }
+        pos = end + 1;
+    }
+    return false;
+}
+
+fn pg_build_sasl_initial(mech: const u8[:], client_first: const u8[:], out: u8[>..]&) {
+    out.push('p');
+    pg_be32(out, 4 + mech.len + 1 + 4 + client_first.len);
+    out.append(mech);
+    out.push(0);
+    pg_be32(out, client_first.len);
+    out.append(client_first);
+}
+
+fn pg_build_sasl_response(client_final: const u8[:], out: u8[>..]&) {
+    out.push('p');
+    pg_be32(out, 4 + client_final.len);
+    out.append(client_final);
+}
+
+fn pg_scram_compute_final(password: const u8[:], c_nonce: const u8[:],
+                          client_first_bare: const u8[:], server_first: const u8[:],
+                          client_final_out: u8[>..]&, expected_server_sig_b64_out: u8[>..]&) -> bool {
+    var full_nonce: u8[>..] = [];
+    var salt_b64: u8[>..] = [];
+    var iter_s: u8[>..] = [];
+    if !pg_scram_attr(server_first, 'r', full_nonce) ||
+       !pg_scram_attr(server_first, 's', salt_b64) ||
+       !pg_scram_attr(server_first, 'i', iter_s) {
+        return false;
+    }
+    if full_nonce.len <= c_nonce.len || !starts_with(full_nonce[..], c_nonce) { return false; }
+    let iters, iok = parse_int(iter_s[..], 10);
+    if !iok || iters < 4096 || iters > 600000 { return false; }
+    var salt: u8[>..] = [];
+    if !base64::decode(salt, salt_b64[..]) || salt.len == 0 { return false; }
+
+    var salted = pg_pbkdf2_sha256(password, salt[..], iters);
+    var client_key = pg_hmac_sha256(salted[..], "Client Key");
+    var stored_key = pg_sha256(client_key[..]);
+    var server_key = pg_hmac_sha256(salted[..], "Server Key");
+
+    var cf_no_proof: u8[>..] = [];
+    format(cf_no_proof, "c=biws,r=", full_nonce[..]);
+
+    var auth_msg: u8[>..] = [];
+    format(auth_msg, client_first_bare, ",", server_first, ",", cf_no_proof[..]);
+
+    var client_sig = pg_hmac_sha256(stored_key[..], auth_msg[..]);
+    var proof: u8[32] = [0; 32];
+    for i in 32 { proof[i] = client_key[i] ^ client_sig[i]; }
+    var proof_b64: u8[>..] = [];
+    base64::encode(proof_b64, proof[..]);
+
+    var server_sig = pg_hmac_sha256(server_key[..], auth_msg[..]);
+    expected_server_sig_b64_out.clear();
+    base64::encode(expected_server_sig_b64_out, server_sig[..]);
+
+    client_final_out.clear();
+    format(client_final_out, cf_no_proof[..], ",p=", proof_b64[..]);
+
+    for i in 32 {
+        salted[i] = 0; client_key[i] = 0; stored_key[i] = 0; server_key[i] = 0;
+        client_sig[i] = 0; proof[i] = 0; server_sig[i] = 0;
+    }
+    return true;
+}
+
 fn pg_build_startup(user: const u8[:], database: const u8[:], out: u8[>..]&) -> bool {
-    if user.len == 0 || database.len == 0 { return false; }
+    if user.len == 0 || database.len == 0 || pg_has_nul(user) || pg_has_nul(database) { return false; }
     var body: u8[>..] = [];
     // Protocol version 3.0 (196608 = 0x00030000)
     pg_be32(body, 196608);
@@ -1455,66 +2376,193 @@ fn pg_build_query(sql: const u8[:], out: u8[>..]&) {
     out.push(0);
 }
 
-// Parse a PostgreSQL backend frame stream; returns 1 when ReadyForQuery ('Z') is reached, 0 if incomplete, -1 on ErrorResponse ('E').
-fn pg_check_ready(buf: const u8[:]) -> i32 {
-    var pos: i64 = 0;
+// Parse a PostgreSQL backend frame stream; drains until ReadyForQuery ('Z') to avoid stream desync.
+// Returns: 1 = ReadyForQuery without error, -2 = ReadyForQuery after ErrorResponse, 0 = incomplete, -1 = framing error.
+fn pg_check_ready_inc(buf: const u8[:], pos: i64&, saw_error: bool&) -> i32 {
     while pos + 5 <= buf.len {
         let tag = buf[pos];
         let flen = pg_read_be32(buf, pos + 1);
-        if flen < 4 { return -1; }
-        if pos + 1 + flen > buf.len { return 0; }
-        if tag == 'E' { return -1; }
-        if tag == 'Z' { return 1; }
+        if flen < 4 || flen > 16777216 { return -1; }
+        if flen > buf.len - pos - 1 { return 0; }
+        if tag == 'E' { saw_error = true; }
         pos += 1 + flen;
+        if tag == 'Z' { return if saw_error { -2 } else { 1 }; }
     }
     return 0;
 }
 
-fn pg_connect(host: const u8[:], port: i32, user: const u8[:], password: const u8[:], database: const u8[:], timeout_ms: i32) -> i64 {
-    let sock = net::connect_tcp(host, port, timeout_ms);
+fn pg_check_ready(buf: const u8[:]) -> i32 {
+    var pos: i64 = 0;
+    var saw_error = false;
+    return pg_check_ready_inc(buf, pos, saw_error);
+}
+
+fn pg_has_sasl_mech(payload: const u8[:], mech: const u8[:]) -> bool {
+    var i: i64 = 0;
+    while i < payload.len {
+        var j = i;
+        while j < payload.len && payload[j] != 0 { j += 1; }
+        if j == i { break; }
+        if payload[i..j] == mech { return true; }
+        i = j + 1;
+    }
+    return false;
+}
+
+fn pg_connect_ex(host: const u8[:], port: i32, user: const u8[:], password: const u8[:],
+                 database: const u8[:], timeout_ms: i32, allow_cleartext: bool) -> i64 {
+    let eff_to_i32 = if timeout_ms > 0 { timeout_ms } else { 5000 };
+    let sock = net::connect_tcp(host, port, eff_to_i32);
     if sock <= 0 { return -1; }
-    let _ = net::set_timeout(sock, timeout_ms, timeout_ms);
+    let _ = net::set_timeout(sock, eff_to_i32, eff_to_i32);
     var msg: u8[>..] = [];
     if !pg_build_startup(user, database, msg) || !net::write_all(sock, msg[..]) {
         net::close(sock);
         return -1;
     }
     var buf: u8[>..] = [];
+    var sent_pw = false;
+    var saw_auth_ok = false;
+    var scram_stage: i32 = 0; // 0=none, 1=sent_initial, 2=sent_final, 3=verified_server
+    var c_nonce: u8[>..] = [];
+    var client_first_bare: u8[>..] = [];
+    var expected_srv_sig: u8[>..] = [];
+    var total_bytes: i64 = 0;
+    var total_frames: i64 = 0;
+    let deadline_ns = clock_ns() + (eff_to_i32 as i64) * 1000000;
+
     loop {
+        if clock_ns() > deadline_ns || total_bytes > 1048576 || buf.len > 1048576 { net::close(sock); return -1; }
         let n = net::read(sock, buf, 4096);
         if n <= 0 { net::close(sock); return -1; }
-        // Check for cleartext password challenge (tag='R', len=8, auth_code=3)
-        if buf.len >= 9 && buf[0] == 'R' && pg_read_be32(buf, 5) == 3 {
+        total_bytes += n;
+        // Scan all complete frames in `buf` while preserving any partial trailing frame
+        var pos: i64 = 0;
+        var saw_unsupported_auth = false;
+        var need_cleartext = false;
+        var need_scram_init = false;
+        var server_first: u8[>..] = [];
+        var saw_error = false;
+        var saw_ready = false;
+        while pos + 5 <= buf.len {
+            let tag = buf[pos];
+            let flen = pg_read_be32(buf, pos + 1);
+            if flen < 4 || flen > 1048576 { net::close(sock); return -1; }
+            if flen > buf.len - pos - 1 { break; }
+            total_frames += 1;
+            if total_frames > 1024 { net::close(sock); return -1; }
+            if tag == 'E' { saw_error = true; }
+            if tag == 'Z' { saw_ready = true; }
+            if tag == 'R' {
+                if flen < 8 { net::close(sock); return -1; }
+                let auth_code = pg_read_be32(buf, pos + 5);
+                let payload = buf[pos + 9..pos + 1 + flen];
+                if auth_code == 0 {
+                    // AuthenticationOk: forbid bypassing SCRAM mutual auth or pending auth challenge
+                    if scram_stage == 1 || scram_stage == 2 || need_cleartext || need_scram_init || (!allow_cleartext && scram_stage != 3) {
+                        saw_unsupported_auth = true;
+                    } else {
+                        saw_auth_ok = true;
+                    }
+                } else if auth_code == 3 {
+                    if allow_cleartext && scram_stage == 0 && !sent_pw && !need_scram_init {
+                        need_cleartext = true;
+                    } else {
+                        saw_unsupported_auth = true;
+                    }
+                } else if auth_code == 10 {
+                    if scram_stage == 0 && !sent_pw && !need_cleartext && pg_has_sasl_mech(payload, "SCRAM-SHA-256") {
+                        need_scram_init = true;
+                    } else {
+                        saw_unsupported_auth = true;
+                    }
+                } else if auth_code == 11 {
+                    if scram_stage == 1 && payload.len > 0 && server_first.len == 0 {
+                        server_first.append(payload);
+                    } else {
+                        saw_unsupported_auth = true;
+                    }
+                } else if auth_code == 12 {
+                    // Verify AuthenticationSASLFinal inline so coalesced R(12)+R(0)+Z succeeds cleanly!
+                    if scram_stage == 2 && payload.len > 0 {
+                        var srv_v: u8[>..] = [];
+                        if pg_scram_attr(payload, 'v', srv_v) && pg_ct_eq(srv_v[..], expected_srv_sig[..]) {
+                            scram_stage = 3;
+                        } else {
+                            saw_unsupported_auth = true;
+                        }
+                    } else {
+                        saw_unsupported_auth = true;
+                    }
+                } else {
+                    saw_unsupported_auth = true;
+                }
+            }
+            pos += 1 + flen;
+        }
+        // Consume only parsed bytes so partial or coalesced frames are never lost
+        if pos > 0 {
+            let rem = buf.len - pos;
+            for i in rem { buf[i] = buf[pos + i]; }
+            buf.resize(rem);
+        }
+        if saw_unsupported_auth || saw_error { net::close(sock); return -1; }
+        if need_cleartext {
+            if pg_has_nul(password) { net::close(sock); return -1; }
             var pw: u8[>..] = [];
             pg_build_password(password, pw);
             if !net::write_all(sock, pw[..]) { net::close(sock); return -1; }
-            buf.clear();
+            sent_pw = true;
             continue;
         }
-        let st = pg_check_ready(buf[..]);
-        if st == 1 { return sock; }
-        if st < 0 { net::close(sock); return -1; }
+        if need_scram_init {
+            var rnd: u8[18] = [0; 18];
+            if !random_bytes(rnd[..]) { net::close(sock); return -1; }
+            c_nonce.clear();
+            base64::encode(c_nonce, rnd[..]);
+            client_first_bare.clear();
+            format(client_first_bare, "n=,r=", c_nonce[..]);
+            var cf_msg: u8[>..] = [];
+            format(cf_msg, "n,,", client_first_bare[..]);
+            var wire: u8[>..] = [];
+            pg_build_sasl_initial("SCRAM-SHA-256", cf_msg[..], wire);
+            if !net::write_all(sock, wire[..]) { net::close(sock); return -1; }
+            scram_stage = 1;
+            continue;
+        }
+        if server_first.len > 0 && scram_stage == 1 {
+            var cf_final: u8[>..] = [];
+            if !pg_scram_compute_final(password, c_nonce[..], client_first_bare[..], server_first[..],
+                                       cf_final, expected_srv_sig) {
+                net::close(sock);
+                return -1;
+            }
+            var wire: u8[>..] = [];
+            pg_build_sasl_response(cf_final[..], wire);
+            if !net::write_all(sock, wire[..]) { net::close(sock); return -1; }
+            scram_stage = 2;
+            continue;
+        }
+        if saw_ready {
+            if !saw_auth_ok || scram_stage == 1 || scram_stage == 2 || (!allow_cleartext && scram_stage != 3) {
+                net::close(sock);
+                return -1;
+            }
+            return sock;
+        }
     }
     return -1;
 }
 
-// Execute a PostgreSQL v3 Simple Query over an authenticated socket and collect DataRow frames into JSON.
-fn pg_exec_simple(sock: i64, sql: const u8[:], rows_json_out: u8[>..]&) -> i64 {
-    if sock <= 0 { return -1; }
-    var msg: u8[>..] = [];
-    pg_build_query(sql, msg);
-    if !net::write_all(sock, msg[..]) { return -1; }
+fn pg_connect(host: const u8[:], port: i32, user: const u8[:], password: const u8[:], database: const u8[:], timeout_ms: i32) -> i64 {
+    return pg_connect_ex(host, port, user, password, database, timeout_ms, true);
+}
 
-    var buf: u8[>..] = [];
-    loop {
-        let n = net::read(sock, buf, 16384);
-        if n <= 0 { return -1; }
-        let st = pg_check_ready(buf[..]);
-        if st < 0 { return -1; }
-        if st == 1 { break; }
-    }
+fn pg_connect_scram_only(host: const u8[:], port: i32, user: const u8[:], password: const u8[:], database: const u8[:], timeout_ms: i32) -> i64 {
+    return pg_connect_ex(host, port, user, password, database, timeout_ms, false);
+}
 
-    // Parse RowDescription ('T') column names and DataRow ('D') column values into JSON array
+fn pg_parse_rows_json(buf: const u8[:], rows_json_out: u8[>..]&) -> i64 {
     var col_names: u8[..63][>..<] = [];
     var row_count: i64 = 0;
     rows_json_out.push('[');
@@ -1532,7 +2580,7 @@ fn pg_exec_simple(sock: i64, sql: const u8[:], rows_json_out: u8[>..]&) -> i64 {
                 let nul = find(body[p..], "\0");
                 if nul < 0 { break; }
                 col_names.push(kboot_ddd::clip(body[p..p + nul], 63));
-                p += nul + 1 + 18; // skip 18 bytes of OID/type metadata
+                p += nul + 1 + 18;
                 if p > body.len { break; }
             }
         } else if tag == 'D' && body.len >= 2 {
@@ -1551,7 +2599,6 @@ fn pg_exec_simple(sock: i64, sql: const u8[:], rows_json_out: u8[>..]&) -> i64 {
                 if p + 4 > body.len { rows_json_out.append("null"); break; }
                 let raw_len = pg_read_be32(body, p);
                 p += 4;
-                // PostgreSQL -1 length = 0xFFFFFFFF -> SQL NULL
                 if raw_len == 4294967295 || raw_len < 0 {
                     rows_json_out.append("null");
                 } else if p + raw_len <= body.len {
@@ -1569,6 +2616,1004 @@ fn pg_exec_simple(sock: i64, sql: const u8[:], rows_json_out: u8[>..]&) -> i64 {
     }
     rows_json_out.push(']');
     return row_count;
+}
+
+fn pg_exec_wire(sock: i64, wire: const u8[:], rows_json_out: u8[>..]&) -> i64 {
+    if !net::write_all(sock, wire) { return -1; }
+    var buf: u8[>..] = [];
+    var scan_pos: i64 = 0;
+    var saw_err = false;
+    loop {
+        if buf.len > 16777216 { return -1; }
+        let n = net::read(sock, buf, 16384);
+        if n <= 0 { return -1; }
+        let st = pg_check_ready_inc(buf[..], scan_pos, saw_err);
+        if st < 0 { return -1; }
+        if st == 1 { break; }
+    }
+    return pg_parse_rows_json(buf[..], rows_json_out);
+}
+
+// Execute a PostgreSQL v3 Simple Query over an authenticated socket and collect DataRow frames into JSON.
+fn pg_exec_simple(sock: i64, sql: const u8[:], rows_json_out: u8[>..]&) -> i64 {
+    if sock <= 0 || pg_has_nul(sql) { return -1; }
+    var msg: u8[>..] = [];
+    pg_build_query(sql, msg);
+    return pg_exec_wire(sock, msg[..], rows_json_out);
+}
+
+// Build a pipelined PostgreSQL v3 Extended Query batch: Parse ('P') + Bind ('B') + Describe ('D') + Execute ('E') + Sync ('S').
+fn pg_build_extended_query(sql: const u8[:], params: const u8[..255][>..<]&, out: u8[>..]&) -> bool {
+    if pg_has_nul(sql) || params.len > 32767 { return false; }
+    // Parse ('P'): unnamed statement "", sql\0, 0 explicit param type OIDs
+    out.push('P');
+    pg_be32(out, 4 + 1 + sql.len + 1 + 2);
+    out.push(0);
+    out.append(sql);
+    out.push(0);
+    pg_be16(out, 0);
+
+    // Bind ('B'): unnamed portal "", unnamed stmt "", 0 param format codes (all text), nparams, [len+bytes], 0 result format codes
+    var bind_body: u8[>..] = [];
+    bind_body.push(0);
+    bind_body.push(0);
+    pg_be16(bind_body, 0);
+    pg_be16(bind_body, params.len);
+    for i in params.len {
+        let pv = params[i][..];
+        pg_be32(bind_body, pv.len);
+        bind_body.append(pv);
+    }
+    pg_be16(bind_body, 0);
+    out.push('B');
+    pg_be32(out, 4 + bind_body.len);
+    out.append(bind_body[..]);
+
+    // Describe ('D'): portal ""
+    out.push('D');
+    pg_be32(out, 4 + 2);
+    out.push('P');
+    out.push(0);
+
+    // Execute ('E'): portal "", max_rows = 0 (unlimited)
+    out.push('E');
+    pg_be32(out, 4 + 1 + 4);
+    out.push(0);
+    pg_be32(out, 0);
+
+    // Sync ('S')
+    out.push('S');
+    pg_be32(out, 4);
+    return true;
+}
+
+// Execute a parameterized PostgreSQL v3 Extended Query (`$1, $2, ...`) cleanly without SQL interpolation.
+fn pg_exec_params(sock: i64, sql: const u8[:], params: const u8[..255][>..<]&, rows_json_out: u8[>..]&) -> i64 {
+    if sock <= 0 { return -1; }
+    var wire: u8[>..] = [];
+    if !pg_build_extended_query(sql, params, wire) { return -1; }
+    return pg_exec_wire(sock, wire[..], rows_json_out);
+}
+
+// ---------------------------------------------------------------------------
+// Unified PostgreSQL Driver Backend for `Db` / `db_prepare` / `sqlite_*` API
+// ---------------------------------------------------------------------------
+
+fn pg_ascii_lower(c: u8) -> u8 {
+    return if c >= 'A' && c <= 'Z' { c + 32 } else { c };
+}
+
+fn pg_starts_with_ci(s: const u8[:], prefix_lower: const u8[:]) -> bool {
+    if s.len < prefix_lower.len { return false; }
+    for i in prefix_lower.len {
+        if pg_ascii_lower(s[i]) != prefix_lower[i] { return false; }
+    }
+    return true;
+}
+
+fn pg_hex_val(c: u8) -> i32 {
+    if c >= '0' && c <= '9' { return (c - '0') as i32; }
+    if c >= 'a' && c <= 'f' { return 10 + ((c - 'a') as i32); }
+    if c >= 'A' && c <= 'F' { return 10 + ((c - 'A') as i32); }
+    return -1;
+}
+
+fn pg_url_decode(src: const u8[:], out: u8[>..]&) {
+    out.clear();
+    var i: i64 = 0;
+    while i < src.len {
+        if src[i] == '%' && i + 2 < src.len {
+            let hi = pg_hex_val(src[i + 1]);
+            let lo = pg_hex_val(src[i + 2]);
+            if hi >= 0 && lo >= 0 {
+                out.push(((hi << 4) | lo) as! u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(src[i]);
+        i += 1;
+    }
+}
+
+fn pg_parse_url(url: const u8[:], host_out: u8[>..]&, port_out: i32&,
+                user_out: u8[>..]&, pass_out: u8[>..]&, db_out: u8[>..]&) -> bool {
+    host_out.clear();
+    user_out.clear();
+    pass_out.clear();
+    db_out.clear();
+    port_out = 5432;
+
+    if !starts_with(url, "postgresql://") && !starts_with(url, "postgres://") {
+        return false;
+    }
+    var rest = if starts_with(url, "postgresql://") { url[13..] } else { url[11..] };
+    // Strip optional query string (?sslmode=...)
+    let qpos = find(rest, "?");
+    if qpos >= 0 { rest = rest[..qpos]; }
+
+    // Split authority and /database
+    let slash = find(rest, "/");
+    if slash < 0 || slash + 1 >= rest.len { return false; }
+    let auth_host = rest[..slash];
+    pg_url_decode(rest[slash + 1..], db_out);
+    if db_out.len == 0 { return false; }
+
+    // Split user[:pass]@host[:port] using last '@' (passwords may contain '@')
+    var at_pos: i64 = -1;
+    for i in auth_host.len {
+        if auth_host[i] == '@' { at_pos = i; }
+    }
+    var host_port = auth_host;
+    if at_pos >= 0 {
+        let user_info = auth_host[..at_pos];
+        host_port = auth_host[at_pos + 1..];
+        let colon = find(user_info, ":");
+        if colon >= 0 {
+            pg_url_decode(user_info[..colon], user_out);
+            pg_url_decode(user_info[colon + 1..], pass_out);
+        } else {
+            pg_url_decode(user_info, user_out);
+        }
+    }
+    if user_out.len == 0 { user_out.append("postgres"); }
+    if host_port.len == 0 { return false; }
+
+    let hcolon = find(host_port, ":");
+    if hcolon >= 0 {
+        host_out.append(host_port[..hcolon]);
+        let pval, pok = parse_int(host_port[hcolon + 1..], 10);
+        if !pok || pval <= 0 || pval > 65535 { return false; }
+        port_out = pval as! i32;
+    } else {
+        host_out.append(host_port);
+    }
+    return host_out.len > 0;
+}
+
+fn pg_translate_sql(sql: const u8[:], out: u8[>..]&) {
+    out.clear();
+    let trimmed = trim(sql);
+    if pg_starts_with_ci(trimmed, "pragma ") {
+        out.append("SELECT 1");
+        return;
+    }
+    var src = trimmed;
+    var append_do_nothing = false;
+    var has_trailing_semi = false;
+    if pg_starts_with_ci(src, "insert or ignore into ") {
+        out.append("INSERT INTO ");
+        src = src[22..];
+        append_do_nothing = true;
+        if src.len > 0 && src[src.len - 1] == ';' {
+            src = src[..src.len - 1];
+            has_trailing_semi = true;
+        }
+    }
+    var param_idx: i64 = 0;
+    var in_sq = false;
+    var in_dq = false;
+    var in_line_comment = false;
+    var in_block_comment = false;
+    var i: i64 = 0;
+    while i < src.len {
+        let c = src[i];
+        if in_line_comment {
+            out.push(c);
+            if c == '\n' { in_line_comment = false; }
+            i += 1;
+            continue;
+        }
+        if in_block_comment {
+            out.push(c);
+            if c == '*' && i + 1 < src.len && src[i + 1] == '/' {
+                out.push('/');
+                in_block_comment = false;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if in_sq {
+            out.push(c);
+            if c == '\'' {
+                if i + 1 < src.len && src[i + 1] == '\'' {
+                    out.push('\'');
+                    i += 2;
+                    continue;
+                }
+                in_sq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_dq {
+            out.push(c);
+            if c == '"' {
+                if i + 1 < src.len && src[i + 1] == '"' {
+                    out.push('"');
+                    i += 2;
+                    continue;
+                }
+                in_dq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '\'' {
+            in_sq = true;
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if c == '"' {
+            in_dq = true;
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if c == '-' && i + 1 < src.len && src[i + 1] == '-' {
+            in_line_comment = true;
+            out.append("--");
+            i += 2;
+            continue;
+        }
+        if c == '/' && i + 1 < src.len && src[i + 1] == '*' {
+            in_block_comment = true;
+            out.append("/*");
+            i += 2;
+            continue;
+        }
+        if c == '?' {
+            param_idx += 1;
+            format(out, "$", param_idx);
+            i += 1;
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    if append_do_nothing {
+        out.append(" ON CONFLICT DO NOTHING");
+        if has_trailing_semi { out.push(';'); }
+    }
+}
+
+fn pg_parse_f64(s: const u8[:]) -> f64 {
+    let t = trim(s);
+    if t.len == 0 { return 0.0; }
+    var i: i64 = 0;
+    var neg = false;
+    if t[i] == '-' { neg = true; i += 1; }
+    else if t[i] == '+' { i += 1; }
+    var val: f64 = 0.0;
+    while i < t.len && t[i] >= '0' && t[i] <= '9' {
+        val = val * 10.0 + (t[i] - '0');
+        i += 1;
+    }
+    if i < t.len && t[i] == '.' {
+        i += 1;
+        var scale: f64 = 0.1;
+        while i < t.len && t[i] >= '0' && t[i] <= '9' {
+            val += (t[i] - '0') * scale;
+            scale = scale * 0.1;
+            i += 1;
+        }
+    }
+    if i < t.len && (t[i] == 'e' || t[i] == 'E') {
+        i += 1;
+        var eneg = false;
+        if i < t.len && t[i] == '-' { eneg = true; i += 1; }
+        else if i < t.len && t[i] == '+' { i += 1; }
+        var exp_v: i64 = 0;
+        while i < t.len && t[i] >= '0' && t[i] <= '9' {
+            exp_v = exp_v * 10 + (t[i] - '0');
+            if exp_v > 308 { exp_v = 308; }
+            i += 1;
+        }
+        for _ in exp_v {
+            if eneg { val = val / 10.0; } else { val = val * 10.0; }
+        }
+    }
+    return if neg { -val } else { val };
+}
+
+fn pg_extract_err_msg(payload: const u8[:], out: u8[>..]&) {
+    var msg: u8[>..] = [];
+    var detail: u8[>..] = [];
+    var i: i64 = 0;
+    while i < payload.len && payload[i] != 0 {
+        let ftype = payload[i];
+        i += 1;
+        let start = i;
+        while i < payload.len && payload[i] != 0 { i += 1; }
+        if ftype == 'M' {
+            msg.clear();
+            msg.append(payload[start..i]);
+        } else if ftype == 'D' {
+            detail.clear();
+            detail.append(payload[start..i]);
+        }
+        if i < payload.len { i += 1; }
+    }
+    if msg.len > 0 {
+        out.append(msg[..]);
+        if detail.len > 0 {
+            out.append(": ");
+            out.append(detail[..]);
+        }
+    }
+}
+
+fn pg_parse_cmd_changes(payload: const u8[:]) -> i64 {
+    var end = payload.len;
+    while end > 0 && payload[end - 1] == 0 { end -= 1; }
+    let tag = payload[..end];
+    if !starts_with(tag, "INSERT ") && !starts_with(tag, "UPDATE ") &&
+       !starts_with(tag, "DELETE ") && !starts_with(tag, "MERGE ") {
+        return 0;
+    }
+    var sp: i64 = -1;
+    for i in tag.len {
+        if tag[i] == ' ' { sp = i; }
+    }
+    if sp < 0 || sp + 1 >= tag.len { return 0; }
+    let n, ok = parse_int(tag[sp + 1..], 10);
+    return if ok && n >= 0 { n } else { 0 };
+}
+
+fn pg_conn_reconnect_locked(idx: i64) -> bool {
+    if g_orm_pool[idx].pg_sock > 0 {
+        net::close(g_orm_pool[idx].pg_sock);
+        g_orm_pool[idx].pg_sock = -1;
+    }
+    g_orm_pool[idx].pg_in_tx = false;
+    g_orm_pool[idx].tx_depth = 0;
+    var host: u8[..127] = g_orm_pool[idx].pg_host;
+    let port = g_orm_pool[idx].pg_port;
+    var user: u8[..63] = g_orm_pool[idx].pg_user;
+    var pass: u8[..127] = g_orm_pool[idx].pg_pass;
+    var dbname: u8[..63] = g_orm_pool[idx].pg_db;
+    let sock = pg_connect_ex(host[..], port, user[..], pass[..], dbname[..], 5000, true);
+    if sock <= 0 { return false; }
+    g_orm_pool[idx].pg_sock = sock;
+    return true;
+}
+
+// Send a complete PG v3 wire request and read frames until ReadyForQuery ('Z').
+// Returns 1 on OK, -2 on SQL ErrorResponse (still synced at 'Z'), -1 on transport/framing error.
+fn pg_conn_roundtrip_locked(idx: i64, wire: const u8[:], buf_out: u8[>..]&) -> i32 {
+    let allow_retry = !g_orm_pool[idx].pg_in_tx;
+    for attempt in 2 {
+        if g_orm_pool[idx].pg_sock <= 0 {
+            if !pg_conn_reconnect_locked(idx) {
+                g_orm_pool[idx].pg_last_err = kboot_ddd::clip("postgresql connection closed", 255);
+                return -1;
+            }
+        }
+        buf_out.clear();
+        let sock = g_orm_pool[idx].pg_sock;
+        var ok_io = net::write_all(sock, wire);
+        var scan_pos: i64 = 0;
+        var saw_err = false;
+        var status: i32 = 0;
+        if ok_io {
+            loop {
+                if buf_out.len > 67108864 { ok_io = false; break; }
+                let n = net::read(sock, buf_out, 16384);
+                if n <= 0 { ok_io = false; break; }
+                status = pg_check_ready_inc(buf_out[..], scan_pos, saw_err);
+                if status == -1 { ok_io = false; break; }
+                if status == 1 || status == -2 { break; }
+            }
+        }
+        if ok_io && (status == 1 || status == -2) {
+            return status;
+        }
+        // Transport failure: close broken socket
+        if g_orm_pool[idx].pg_sock > 0 {
+            net::close(g_orm_pool[idx].pg_sock);
+            g_orm_pool[idx].pg_sock = -1;
+        }
+        g_orm_pool[idx].pg_in_tx = false;
+        g_orm_pool[idx].tx_depth = 0;
+        if attempt == 0 && allow_retry {
+            if pg_conn_reconnect_locked(idx) { continue; }
+        }
+        g_orm_pool[idx].pg_last_err = kboot_ddd::clip("postgresql transport error", 255);
+        return -1;
+    }
+    return -1;
+}
+
+fn pg_conn_exec_simple(idx: i64, sql: const u8[:], err_out: u8[>..]&) -> i32 {
+    if idx < 0 || idx >= 256 || !g_orm_pool[idx].active || !g_orm_pool[idx].is_pg {
+        err_out.append("database closed");
+        return 1;
+    }
+    if pg_has_nul(sql) {
+        err_out.append("SQL contains NUL byte");
+        return 1;
+    }
+    let trimmed = trim(sql);
+    var eff_sql: u8[>..] = [];
+    if pg_starts_with_ci(trimmed, "pragma ") {
+        eff_sql.append("SELECT 1;");
+    } else if pg_starts_with_ci(trimmed, "insert or ignore into ") {
+        pg_translate_sql(trimmed, eff_sql);
+    } else {
+        eff_sql.append(sql);
+    }
+
+    var wire: u8[>..] = [];
+    pg_build_query(eff_sql[..], wire);
+
+    let mu = g_orm_pool[idx].mu;
+    if mu != 0 { ffi::mutex_lock(mu); }
+    var buf: u8[>..] = [];
+    let st = pg_conn_roundtrip_locked(idx, wire[..], buf);
+    var err_msg: u8[>..] = [];
+    var changes: i64 = 0;
+    if st == 1 || st == -2 {
+        var pos: i64 = 0;
+        while pos + 5 <= buf.len {
+            let tag = buf[pos];
+            let flen = pg_read_be32(buf[..], pos + 1);
+            if flen < 4 || pos + 1 + flen > buf.len { break; }
+            let body = buf[pos + 5..pos + 1 + flen];
+            if tag == 'E' && err_msg.len == 0 {
+                pg_extract_err_msg(body, err_msg);
+            } else if tag == 'C' {
+                changes += pg_parse_cmd_changes(body);
+            } else if tag == 'Z' && body.len >= 1 {
+                g_orm_pool[idx].pg_in_tx = (body[0] != 'I');
+            }
+            pos += 1 + flen;
+        }
+        g_orm_pool[idx].pg_changes = changes;
+    }
+    if st != 1 {
+        if err_msg.len > 0 {
+            g_orm_pool[idx].pg_last_err = kboot_ddd::clip(err_msg[..], 255);
+            err_out.append(err_msg[..]);
+        } else if g_orm_pool[idx].pg_last_err.len > 0 {
+            err_out.append(g_orm_pool[idx].pg_last_err[..]);
+        } else {
+            err_out.append("postgresql query failed");
+        }
+    } else {
+        g_orm_pool[idx].pg_last_err = "";
+    }
+    if mu != 0 { ffi::mutex_unlock(mu); }
+    return if st == 1 { SQLITE_OK } else { 1 };
+}
+
+fn pg_stmt_slot_idx_locked(stmt: u64) -> i64 {
+    if (stmt & PG_STMT_TAG) == 0 { return -1; }
+    let raw = (stmt & (~PG_STMT_TAG)) as i64;
+    if raw <= 0 || raw > PG_STMT_CAP { return -1; }
+    let sidx = raw - 1;
+    if !g_pg_slots[sidx].active { return -1; }
+    return sidx;
+}
+
+fn pg_arena_append_locked(src: const u8[:]) -> i64 {
+    if src.len == 0 { return 0; }
+    if g_pg_arena_used + src.len > PG_ARENA_CAP {
+        pg_pool_compact_force_locked();
+        if g_pg_arena_used + src.len > PG_ARENA_CAP { return -1; }
+    }
+    let off = g_pg_arena_used;
+    for i in src.len {
+        g_pg_arena[off + i] = src[i];
+    }
+    g_pg_arena_used = off + src.len;
+    return off;
+}
+
+fn pg_col_push_locked(name: u8[..63], oid: i64) -> bool {
+    if g_pg_col_used >= PG_COL_CAP {
+        pg_pool_compact_force_locked();
+        if g_pg_col_used >= PG_COL_CAP { return false; }
+    }
+    let idx = g_pg_col_used;
+    g_pg_col_names[idx] = name;
+    g_pg_col_oids[idx] = oid;
+    g_pg_col_used = idx + 1;
+    return true;
+}
+
+fn pg_row_push_locked(off: i64) -> bool {
+    if g_pg_row_used >= PG_ROW_CAP {
+        pg_pool_compact_force_locked();
+        if g_pg_row_used >= PG_ROW_CAP { return false; }
+    }
+    let idx = g_pg_row_used;
+    g_pg_row_offsets[idx] = off;
+    g_pg_row_used = idx + 1;
+    return true;
+}
+
+fn pg_pool_compact_force_locked() {
+    if g_pg_active <= 0 {
+        g_pg_arena_used = 0;
+        g_pg_col_used = 0;
+        g_pg_row_used = 0;
+        return;
+    }
+    var new_arena: u8[>..] = [];
+    var new_cnames: u8[..63][>..<] = [];
+    var new_coids: i64[>..] = [];
+    var new_roffs: i64[>..] = [];
+    for i in PG_STMT_CAP {
+        if !g_pg_slots[i].active { continue; }
+        let so = g_pg_slots[i].sql_off;
+        let sl = g_pg_slots[i].sql_len;
+        let nso = new_arena.len;
+        if sl > 0 { new_arena.append(g_pg_arena[so..so + sl]); }
+        g_pg_slots[i].sql_off = nso;
+
+        let pc = g_pg_slots[i].param_count;
+        for p in pc {
+            if !g_pg_slots[i].params[p].is_null && g_pg_slots[i].params[p].len > 0 {
+                let po = g_pg_slots[i].params[p].off;
+                let pl = g_pg_slots[i].params[p].len;
+                let npo = new_arena.len;
+                new_arena.append(g_pg_arena[po..po + pl]);
+                g_pg_slots[i].params[p].off = npo;
+            }
+        }
+        let wo = g_pg_slots[i].wire_off;
+        let wl = g_pg_slots[i].wire_len;
+        let nwo = new_arena.len;
+        if wl > 0 { new_arena.append(g_pg_arena[wo..wo + wl]); }
+        g_pg_slots[i].wire_off = nwo;
+
+        let nc = g_pg_slots[i].num_cols;
+        let cs = g_pg_slots[i].col_start;
+        let ncs = new_cnames.len;
+        for c in nc {
+            new_cnames.push(g_pg_col_names[cs + c]);
+            new_coids.push(g_pg_col_oids[cs + c]);
+        }
+        g_pg_slots[i].col_start = ncs;
+
+        let rc = g_pg_slots[i].row_count;
+        let rs = g_pg_slots[i].row_start;
+        let nrs = new_roffs.len;
+        for r in rc {
+            new_roffs.push(g_pg_row_offsets[rs + r]);
+        }
+        g_pg_slots[i].row_start = nrs;
+    }
+    let alen = if new_arena.len > PG_ARENA_CAP { PG_ARENA_CAP } else { new_arena.len };
+    for i in alen { g_pg_arena[i] = new_arena[i]; }
+    g_pg_arena_used = alen;
+    let clen = if new_cnames.len > PG_COL_CAP { PG_COL_CAP } else { new_cnames.len };
+    for i in clen { g_pg_col_names[i] = new_cnames[i]; g_pg_col_oids[i] = new_coids[i]; }
+    g_pg_col_used = clen;
+    let rlen = if new_roffs.len > PG_ROW_CAP { PG_ROW_CAP } else { new_roffs.len };
+    for i in rlen { g_pg_row_offsets[i] = new_roffs[i]; }
+    g_pg_row_used = rlen;
+}
+
+fn pg_pool_compact_locked() {
+    if g_pg_active <= 0 {
+        g_pg_arena_used = 0;
+        g_pg_col_used = 0;
+        g_pg_row_used = 0;
+        return;
+    }
+    if g_pg_arena_used > (PG_ARENA_CAP / 2) || g_pg_col_used > (PG_COL_CAP / 2) || g_pg_row_used > (PG_ROW_CAP / 2) {
+        pg_pool_compact_force_locked();
+    }
+}
+
+fn pg_stmt_prepare(db_idx: i64, sql: const u8[:]) -> u64 {
+    if db_idx < 0 || db_idx >= 256 || !g_orm_pool[db_idx].active || !g_orm_pool[db_idx].is_pg {
+        return 0;
+    }
+    if pg_has_nul(sql) {
+        g_orm_pool[db_idx].pg_last_err = kboot_ddd::clip("SQL contains NUL byte", 255);
+        return 0;
+    }
+    var translated: u8[>..] = [];
+    pg_translate_sql(sql, translated);
+
+    orm_lock_acquire();
+    var sidx: i64 = -1;
+    for i in PG_STMT_CAP {
+        if !g_pg_slots[i].active {
+            let so = pg_arena_append_locked(translated[..]);
+            if so < 0 { break; }
+            g_pg_slots[i] = PgStmtMeta {
+                active: true,
+                db_idx: db_idx,
+                sql_off: so,
+                sql_len: translated.len,
+                ..
+            };
+            g_pg_active += 1;
+            sidx = i;
+            break;
+        }
+    }
+    orm_lock_release();
+    if sidx < 0 {
+        g_orm_pool[db_idx].pg_last_err = kboot_ddd::clip("postgresql statement pool full", 255);
+        return 0;
+    }
+    return PG_STMT_TAG | ((sidx + 1) as u64);
+}
+
+fn pg_stmt_bind_text(stmt: u64, idx: i32, val: const u8[:]) -> i32 {
+    if idx < 1 || idx > 64 { return 1; }
+    orm_lock_acquire();
+    let sidx = pg_stmt_slot_idx_locked(stmt);
+    if sidx < 0 { orm_lock_release(); return 1; }
+    let p_idx = (idx - 1) as i64;
+    if idx > g_pg_slots[sidx].param_count {
+        var k = g_pg_slots[sidx].param_count;
+        while k < idx {
+            g_pg_slots[sidx].params[k] = PgParamSpan { is_null: true, off: 0, len: 0 };
+            k += 1;
+        }
+        g_pg_slots[sidx].param_count = idx;
+    }
+    let off = if val.len > 0 { pg_arena_append_locked(val) } else { 0 };
+    if off < 0 { orm_lock_release(); return 1; }
+    g_pg_slots[sidx].params[p_idx] = PgParamSpan { is_null: false, off: off, len: val.len };
+    orm_lock_release();
+    return SQLITE_OK;
+}
+
+fn pg_stmt_bind_int(stmt: u64, idx: i32, val: i64) -> i32 {
+    var tmp: u8[>..] = [];
+    format(tmp, val);
+    return pg_stmt_bind_text(stmt, idx, tmp[..]);
+}
+
+fn pg_stmt_bind_real(stmt: u64, idx: i32, val: f64) -> i32 {
+    var tmp: u8[>..] = [];
+    format(tmp, val);
+    return pg_stmt_bind_text(stmt, idx, tmp[..]);
+}
+
+fn pg_stmt_bind_null(stmt: u64, idx: i32) -> i32 {
+    if idx < 1 || idx > 64 { return 1; }
+    orm_lock_acquire();
+    let sidx = pg_stmt_slot_idx_locked(stmt);
+    if sidx < 0 { orm_lock_release(); return 1; }
+    let p_idx = (idx - 1) as i64;
+    if idx > g_pg_slots[sidx].param_count {
+        var k = g_pg_slots[sidx].param_count;
+        while k < idx {
+            g_pg_slots[sidx].params[k] = PgParamSpan { is_null: true, off: 0, len: 0 };
+            k += 1;
+        }
+        g_pg_slots[sidx].param_count = idx;
+    }
+    g_pg_slots[sidx].params[p_idx] = PgParamSpan { is_null: true, off: 0, len: 0 };
+    orm_lock_release();
+    return SQLITE_OK;
+}
+
+fn pg_stmt_step(stmt: u64) -> i32 {
+    orm_lock_acquire();
+    let sidx = pg_stmt_slot_idx_locked(stmt);
+    if sidx < 0 { orm_lock_release(); return 1; }
+    let already_exec = g_pg_slots[sidx].executed;
+    var db_idx: i64 = -1;
+    var wire: u8[>..] = [];
+    if !already_exec {
+        db_idx = g_pg_slots[sidx].db_idx;
+        let so = g_pg_slots[sidx].sql_off;
+        let sl = g_pg_slots[sidx].sql_len;
+        // Build Parse ('P') + Bind ('B') + Describe ('D') + Execute ('E') + Sync ('S')
+        wire.push('P');
+        pg_be32(wire, 4 + 1 + sl + 1 + 2);
+        wire.push(0);
+        if sl > 0 { wire.append(g_pg_arena[so..so + sl]); }
+        wire.push(0);
+        pg_be16(wire, 0);
+
+        var bind_body: u8[>..] = [];
+        bind_body.push(0);
+        bind_body.push(0);
+        pg_be16(bind_body, 0);
+        let np = g_pg_slots[sidx].param_count;
+        pg_be16(bind_body, np);
+        for i in np {
+            let ps = g_pg_slots[sidx].params[i];
+            if ps.is_null {
+                pg_be32(bind_body, 4294967295);
+            } else {
+                pg_be32(bind_body, ps.len);
+                if ps.len > 0 { bind_body.append(g_pg_arena[ps.off..ps.off + ps.len]); }
+            }
+        }
+        pg_be16(bind_body, 0);
+        wire.push('B');
+        pg_be32(wire, 4 + bind_body.len);
+        wire.append(bind_body[..]);
+
+        wire.push('D');
+        pg_be32(wire, 6);
+        wire.push('P');
+        wire.push(0);
+
+        wire.push('E');
+        pg_be32(wire, 9);
+        wire.push(0);
+        pg_be32(wire, 0);
+
+        wire.push('S');
+        pg_be32(wire, 4);
+    }
+    orm_lock_release();
+
+    if !already_exec {
+        if db_idx < 0 || db_idx >= 256 || !g_orm_pool[db_idx].active || !g_orm_pool[db_idx].is_pg {
+            orm_lock_acquire();
+            if pg_stmt_slot_idx_locked(stmt) == sidx {
+                g_pg_slots[sidx].executed = true;
+                g_pg_slots[sidx].failed = true;
+            }
+            orm_lock_release();
+            return 1;
+        }
+        var resp_buf: u8[>..] = [];
+        let mu = g_orm_pool[db_idx].mu;
+        if mu != 0 { ffi::mutex_lock(mu); }
+        let st = pg_conn_roundtrip_locked(db_idx, wire[..], resp_buf);
+        var err_msg: u8[>..] = [];
+        var changes: i64 = 0;
+        var local_cnames: u8[..63][>..<] = [];
+        var local_coids: i64[>..] = [];
+        var local_roffs: i64[>..] = [];
+        if st == 1 || st == -2 {
+            var pos: i64 = 0;
+            while pos + 5 <= resp_buf.len {
+                let tag = resp_buf[pos];
+                let flen = pg_read_be32(resp_buf[..], pos + 1);
+                if flen < 4 || pos + 1 + flen > resp_buf.len { break; }
+                let body_start = pos + 5;
+                let body_end = pos + 1 + flen;
+                if tag == 'T' && body_end - body_start >= 2 {
+                    local_cnames.clear();
+                    local_coids.clear();
+                    let ncols = ((resp_buf[body_start] as i64) << 8) | resp_buf[body_start + 1];
+                    var p = body_start + 2;
+                    for _ in ncols {
+                        let nul = find(resp_buf[p..body_end], "\0");
+                        if nul < 0 || p + nul + 1 + 18 > body_end { break; }
+                        local_cnames.push(kboot_ddd::clip(resp_buf[p..p + nul], 63));
+                        let oid = pg_read_be32(resp_buf[..], p + nul + 1 + 6);
+                        local_coids.push(oid);
+                        p += nul + 1 + 18;
+                    }
+                } else if tag == 'D' && body_end - body_start >= 2 {
+                    local_roffs.push(pos);
+                } else if tag == 'C' {
+                    changes += pg_parse_cmd_changes(resp_buf[body_start..body_end]);
+                } else if tag == 'E' && err_msg.len == 0 {
+                    pg_extract_err_msg(resp_buf[body_start..body_end], err_msg);
+                } else if tag == 'Z' && body_end - body_start >= 1 {
+                    g_orm_pool[db_idx].pg_in_tx = (resp_buf[body_start] != 'I');
+                }
+                pos += 1 + flen;
+            }
+            g_orm_pool[db_idx].pg_changes = changes;
+        }
+        if st != 1 {
+            if err_msg.len > 0 {
+                g_orm_pool[db_idx].pg_last_err = kboot_ddd::clip(err_msg[..], 255);
+            }
+        } else {
+            g_orm_pool[db_idx].pg_last_err = "";
+        }
+        if mu != 0 { ffi::mutex_unlock(mu); }
+
+        orm_lock_acquire();
+        if pg_stmt_slot_idx_locked(stmt) != sidx { orm_lock_release(); return 1; }
+        let wo = if resp_buf.len > 0 { pg_arena_append_locked(resp_buf[..]) } else { 0 };
+        var store_ok = (wo >= 0);
+        if store_ok {
+            g_pg_slots[sidx].wire_off = wo;
+            g_pg_slots[sidx].wire_len = resp_buf.len;
+
+            if g_pg_col_used + local_cnames.len > PG_COL_CAP { pg_pool_compact_force_locked(); }
+            let cs = g_pg_col_used;
+            for i in local_cnames.len {
+                if !pg_col_push_locked(local_cnames[i], local_coids[i]) { store_ok = false; break; }
+            }
+            g_pg_slots[sidx].col_start = cs;
+            g_pg_slots[sidx].num_cols = if store_ok { local_cnames.len as! i32 } else { 0 };
+
+            if store_ok {
+                if g_pg_row_used + local_roffs.len > PG_ROW_CAP { pg_pool_compact_force_locked(); }
+                let rs = g_pg_row_used;
+                for i in local_roffs.len {
+                    if !pg_row_push_locked(local_roffs[i]) { store_ok = false; break; }
+                }
+                g_pg_slots[sidx].row_start = rs;
+                g_pg_slots[sidx].row_count = if store_ok { local_roffs.len } else { 0 };
+            }
+        }
+        g_pg_slots[sidx].failed = (st != 1) || !store_ok;
+        g_pg_slots[sidx].executed = true;
+        g_pg_slots[sidx].row_cursor = -1;
+        orm_lock_release();
+    }
+
+    orm_lock_acquire();
+    let s2 = pg_stmt_slot_idx_locked(stmt);
+    if s2 < 0 || g_pg_slots[s2].failed { orm_lock_release(); return 1; }
+    g_pg_slots[s2].row_cursor += 1;
+    let has_row = g_pg_slots[s2].row_cursor < g_pg_slots[s2].row_count;
+    orm_lock_release();
+    return if has_row { SQLITE_ROW } else { SQLITE_DONE };
+}
+
+fn pg_stmt_cell_locked(sidx: i64, col: i32, start_out: i64&, len_out: i64&) -> bool {
+    let rc = g_pg_slots[sidx].row_cursor;
+    if rc < 0 || rc >= g_pg_slots[sidx].row_count || col < 0 { return false; }
+    let wo = g_pg_slots[sidx].wire_off;
+    let wl = g_pg_slots[sidx].wire_len;
+    let rel_pos = g_pg_row_offsets[g_pg_slots[sidx].row_start + rc];
+    if rel_pos < 0 || rel_pos + 5 > wl { return false; }
+    let pos = wo + rel_pos;
+    let flen = pg_read_be32(g_pg_arena[..], pos + 1);
+    let body_start = pos + 5;
+    let body_end = pos + 1 + flen;
+    if body_end > wo + wl || body_end - body_start < 2 { return false; }
+    let ncols = ((g_pg_arena[body_start] as i64) << 8) | g_pg_arena[body_start + 1];
+    if col >= ncols { return false; }
+    var p = body_start + 2;
+    for c in ncols {
+        if p + 4 > body_end { return false; }
+        let raw_len = pg_read_be32(g_pg_arena[..], p);
+        p += 4;
+        if c == col {
+            if raw_len == 4294967295 || raw_len < 0 || p + raw_len > body_end { return false; }
+            start_out = p;
+            len_out = raw_len;
+            return true;
+        }
+        if raw_len != 4294967295 && raw_len >= 0 {
+            p += raw_len;
+        }
+    }
+    return false;
+}
+
+fn pg_stmt_col_count(stmt: u64) -> i32 {
+    orm_lock_acquire();
+    let sidx = pg_stmt_slot_idx_locked(stmt);
+    let nc = if sidx < 0 { 0 } else { g_pg_slots[sidx].num_cols };
+    orm_lock_release();
+    return nc;
+}
+
+fn pg_stmt_col_type(stmt: u64, col: i32) -> i32 {
+    orm_lock_acquire();
+    let sidx = pg_stmt_slot_idx_locked(stmt);
+    if sidx < 0 { orm_lock_release(); return SQLITE_TYPE_NULL; }
+    var st: i64 = 0;
+    var ln: i64 = 0;
+    if !pg_stmt_cell_locked(sidx, col, st, ln) { orm_lock_release(); return SQLITE_TYPE_NULL; }
+    var res = SQLITE_TYPE_TEXT;
+    if col >= 0 && col < g_pg_slots[sidx].num_cols {
+        let oid = g_pg_col_oids[g_pg_slots[sidx].col_start + col];
+        if oid == 20 || oid == 21 || oid == 23 || oid == 16 { res = SQLITE_TYPE_INT; }
+        else if oid == 700 || oid == 701 || oid == 1700 { res = SQLITE_TYPE_FLOAT; }
+    }
+    orm_lock_release();
+    return res;
+}
+
+fn pg_stmt_col_int(stmt: u64, col: i32) -> i64 {
+    orm_lock_acquire();
+    let sidx = pg_stmt_slot_idx_locked(stmt);
+    if sidx < 0 { orm_lock_release(); return 0; }
+    var st: i64 = 0;
+    var ln: i64 = 0;
+    if !pg_stmt_cell_locked(sidx, col, st, ln) || ln == 0 { orm_lock_release(); return 0; }
+    let cell = g_pg_arena[st..st + ln];
+    var res: i64 = 0;
+    if cell == "t" || cell == "true" { res = 1; }
+    else if cell == "f" || cell == "false" { res = 0; }
+    else {
+        let v, ok = parse_int(cell, 10);
+        res = if ok { v } else { 0 };
+    }
+    orm_lock_release();
+    return res;
+}
+
+fn pg_stmt_col_real(stmt: u64, col: i32) -> f64 {
+    orm_lock_acquire();
+    let sidx = pg_stmt_slot_idx_locked(stmt);
+    if sidx < 0 { orm_lock_release(); return 0.0; }
+    var st: i64 = 0;
+    var ln: i64 = 0;
+    if !pg_stmt_cell_locked(sidx, col, st, ln) || ln == 0 { orm_lock_release(); return 0.0; }
+    let res = pg_parse_f64(g_pg_arena[st..st + ln]);
+    orm_lock_release();
+    return res;
+}
+
+fn pg_stmt_col_text(stmt: u64, col: i32, out: u8[>..]&) -> i32 {
+    orm_lock_acquire();
+    let sidx = pg_stmt_slot_idx_locked(stmt);
+    if sidx < 0 { orm_lock_release(); return 0; }
+    var st: i64 = 0;
+    var ln: i64 = 0;
+    if !pg_stmt_cell_locked(sidx, col, st, ln) { orm_lock_release(); return 0; }
+    if ln > 0 { out.append(g_pg_arena[st..st + ln]); }
+    orm_lock_release();
+    return 1;
+}
+
+fn pg_stmt_col_name(stmt: u64, col: i32, out: u8[>..]&) -> i32 {
+    orm_lock_acquire();
+    let sidx = pg_stmt_slot_idx_locked(stmt);
+    if sidx < 0 || col < 0 || col >= g_pg_slots[sidx].num_cols { orm_lock_release(); return 0; }
+    out.append(g_pg_col_names[g_pg_slots[sidx].col_start + col][..]);
+    orm_lock_release();
+    return 1;
+}
+
+fn pg_stmt_reset(stmt: u64) -> i32 {
+    orm_lock_acquire();
+    let sidx = pg_stmt_slot_idx_locked(stmt);
+    if sidx < 0 { orm_lock_release(); return 1; }
+    g_pg_slots[sidx].param_count = 0;
+    g_pg_slots[sidx].executed = false;
+    g_pg_slots[sidx].failed = false;
+    g_pg_slots[sidx].row_cursor = -1;
+    g_pg_slots[sidx].num_cols = 0;
+    g_pg_slots[sidx].row_count = 0;
+    g_pg_slots[sidx].wire_len = 0;
+    orm_lock_release();
+    return SQLITE_OK;
+}
+
+fn pg_stmt_finalize(stmt: u64) {
+    orm_lock_acquire();
+    let sidx = pg_stmt_slot_idx_locked(stmt);
+    if sidx >= 0 {
+        g_pg_slots[sidx].active = false;
+        g_pg_slots[sidx].sql_len = 0;
+        g_pg_slots[sidx].param_count = 0;
+        g_pg_slots[sidx].num_cols = 0;
+        g_pg_slots[sidx].row_count = 0;
+        g_pg_slots[sidx].wire_len = 0;
+        g_pg_active -= 1;
+        pg_pool_compact_locked();
+    }
+    orm_lock_release();
 }
 
 // ---------------------------------------------------------------------------
