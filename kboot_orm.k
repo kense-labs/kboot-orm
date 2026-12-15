@@ -3901,15 +3901,15 @@ fn init_cache_and_lock_tables(db: const Db&) -> kboot_ddd::DomainError {
         CREATE TABLE IF NOT EXISTS _kboot_cache (
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL,
-            expires_at_ms INTEGER NOT NULL
-        ) WITHOUT ROWID;
+            expires_at_ms BIGINT NOT NULL
+        );
 
         CREATE TABLE IF NOT EXISTS _kboot_locks (
             name TEXT PRIMARY KEY,
             owner_token TEXT NOT NULL,
-            lease_epoch INTEGER NOT NULL DEFAULT 1,
-            expires_at_ms INTEGER NOT NULL
-        ) WITHOUT ROWID;
+            lease_epoch BIGINT NOT NULL DEFAULT 1,
+            expires_at_ms BIGINT NOT NULL
+        );
         """);
 }
 
