@@ -1680,12 +1680,27 @@ fn migration_applied(db: const Db&, version: const u8[:]) -> bool {
     return sqlite_step(stmt) == SQLITE_ROW;
 }
 
+// CREATE TABLE IF NOT EXISTS can still race in PostgreSQL's system catalog.
+// Serialize bootstrap, version checks and DDL in the same transaction. SQLite
+// already serializes writers with BEGIN IMMEDIATE.
+fn begin_migration(db: const Db&) -> kboot_ddd::DomainError {
+    let begin = db_begin(db);
+    if kboot_ddd::is_err(begin) { return begin; }
+    if db.driver[..] == "postgres" {
+        let lock = db_exec(db, "SELECT pg_advisory_xact_lock(hashtextextended('kboot.orm.migrations', 0))");
+        if kboot_ddd::is_err(lock) {
+            let _ = db_rollback(db);
+            return lock;
+        }
+    }
+    let err = init_framework_tables(db);
+    if kboot_ddd::is_err(err) { let _ = db_rollback(db); }
+    return err;
+}
+
 // Run a versioned migration idempotently inside a transaction. Returns true if newly applied.
 fn run_migration(db: const Db&, version: const u8[:], name: const u8[:], sql: const u8[:]) -> bool, kboot_ddd::DomainError {
-    let e0 = init_framework_tables(db);
-    if kboot_ddd::is_err(e0) { return false, e0; }
-
-    let eb = db_begin(db);
+    let eb = begin_migration(db);
     if kboot_ddd::is_err(eb) { return false, eb; }
     if migration_applied(db, version) {
         let _ = db_rollback(db);
@@ -1718,19 +1733,18 @@ fn run_migration(db: const Db&, version: const u8[:], name: const u8[:], sql: co
 // Enterprise drift-protected migration runner: verifies checksum of already-applied migrations.
 fn run_migration_checked(db: const Db&, version: const u8[:], name: const u8[:],
                          sql: const u8[:], checksum: const u8[:]) -> bool, kboot_ddd::DomainError {
-    let e0 = init_framework_tables(db);
-    if kboot_ddd::is_err(e0) { return false, e0; }
+    let eb = begin_migration(db);
+    if kboot_ddd::is_err(eb) { return false, eb; }
     let e_tbl = db_exec(db, """
         CREATE TABLE IF NOT EXISTS _kboot_migration_checksums (
             version TEXT PRIMARY KEY,
             checksum TEXT NOT NULL
         );
         """);
-    if kboot_ddd::is_err(e_tbl) { return false, e_tbl; }
-
-    // Check applied status & checksum, or apply migration + checksum atomically in one transaction
-    let eb = db_begin(db);
-    if kboot_ddd::is_err(eb) { return false, eb; }
+    if kboot_ddd::is_err(e_tbl) {
+        let _ = db_rollback(db);
+        return false, e_tbl;
+    }
     if migration_applied(db, version) {
         let sel, es = db_prepare(db, "SELECT checksum FROM _kboot_migration_checksums WHERE version = ? LIMIT 1");
         if kboot_ddd::is_err(es) {
@@ -1800,7 +1814,7 @@ fn run_migration_checked(db: const Db&, version: const u8[:], name: const u8[:],
 
 // Roll back an applied versioned migration atomically using `down_sql`. Returns true if rolled back.
 fn rollback_migration(db: const Db&, version: const u8[:], down_sql: const u8[:]) -> bool, kboot_ddd::DomainError {
-    let eb = db_begin(db);
+    let eb = begin_migration(db);
     if kboot_ddd::is_err(eb) { return false, eb; }
     if !migration_applied(db, version) {
         let _ = db_rollback(db);
