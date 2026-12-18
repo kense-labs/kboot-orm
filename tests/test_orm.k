@@ -1,6 +1,35 @@
 import std;
+import net;
 import kboot_orm from "..";
 import kboot_ddd;
+
+@kboot_orm::Table("all_types_t")
+struct AllTypesModel {
+    @kboot_orm::PrimaryKey
+    @kboot_orm::Column("id", "TEXT", false)
+    id: u8[..63] = "",
+
+    @kboot_orm::Column("v_i64", "INTEGER", false)
+    v_i64: i64 = 0,
+
+    @kboot_orm::Column("v_i32", "INTEGER", false)
+    v_i32: i32 = 0,
+
+    @kboot_orm::Column("v_u64", "INTEGER", false)
+    v_u64: u64 = 0,
+
+    @kboot_orm::Column("v_u32", "INTEGER", false)
+    v_u32: u32 = 0,
+
+    @kboot_orm::Column("v_bool", "INTEGER", false)
+    v_bool: bool = false,
+
+    @kboot_orm::Column("v_f64", "REAL", false)
+    v_f64: f64 = 0.0,
+
+    @kboot_orm::Column("v_f32", "REAL", false)
+    v_f32: f32 = 0.0,
+}
 
 @kboot_orm::Table("workspaces")
 struct WorkspaceModel {
@@ -221,10 +250,177 @@ fn main() {
     var ov_qb = kboot_orm::QueryBuilder { .. };
     kboot_orm::qb_from(ov_qb, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa;DROP");
     assert(kboot_ddd::is_err(kboot_orm::qb_validate(ov_qb)));
+    var empty_lk = kboot_orm::DistributedLock { name: "l_none", owner_token: "", lease_epoch: 1, .. };
+    let rel_empty, _ = kboot_orm::lock_release(db, empty_lk);
+    assert(!rel_empty);
     var bad_ev = kboot_orm::ClaimedOutboxEvent { .. };
     var bad_pay: u8[>..] = [];
     let _, e_neg_lease = kboot_orm::outbox_claim_next(db, 1000, 0, bad_ev, bad_pay);
     assert(kboot_ddd::is_err(e_neg_lease));
+
+    // Rapid prepared statement cache stress across 128 distinct queries + repeated reuse & close
+    var stress_db, estr = kboot_orm::db_open_sqlite(":memory:");
+    assert(!kboot_ddd::is_err(estr));
+    assert(!kboot_ddd::is_err(kboot_orm::db_exec(stress_db, "CREATE TABLE kv (k INTEGER PRIMARY KEY, v TEXT)")));
+    for si in 128 {
+        var sql: u8[>..] = [];
+        format(sql, "INSERT OR REPLACE INTO kv (k, v) VALUES (?, 'v", si, "')");
+        let st, es = kboot_orm::db_prepare(stress_db, sql[..]);
+        assert(!kboot_ddd::is_err(es));
+        let _ = kboot_orm::sqlite_bind_int(st, 1, si);
+        assert(kboot_orm::sqlite_step(st) == kboot_orm::SQLITE_DONE);
+        kboot_orm::sqlite_finalize(st);
+    }
+    kboot_orm::db_close(stress_db);
+
+    // Wave-2 coverage Part A: AllTypesModel (all stmt_bind_val/stmt_read_val overloads + upsert_model),
+    // SQLite low-level wrappers (real, null, col_*, rows_to_json, db_query_*, qb_select, sqlite_job_complete_fast, db_cache_misses)
+    var at_ddl: u8[>..] = [];
+    kboot_orm::create_table_sql<AllTypesModel>(at_ddl);
+    assert(!kboot_ddd::is_err(kboot_orm::db_exec(db, at_ddl[..])));
+    let am1 = AllTypesModel { id: "a1", v_i64: -999, v_i32: -42, v_u64: 123456, v_u32: 77, v_bool: true, v_f64: 3.5, v_f32: 1.25 };
+    assert(!kboot_ddd::is_err(kboot_orm::insert_model(db, am1)));
+    let am2 = AllTypesModel { id: "a1", v_i64: -888, v_i32: -41, v_u64: 654321, v_u32: 88, v_bool: false, v_f64: 6.25, v_f32: 2.5 };
+    assert(!kboot_ddd::is_err(kboot_orm::upsert_model(db, am2)));
+    var am_read = AllTypesModel { .. };
+    let am_found, e_am = kboot_orm::find_by_id(db, "a1", am_read);
+    assert(am_found && !kboot_ddd::is_err(e_am) && am_read.v_i64 == -888 && am_read.v_u32 == 88 && !am_read.v_bool);
+
+    // Low-level SQLite bind_real/bind_null/col_*/rows_to_json/db_query_text_i64/db_query_rows_json/qb_select/non-finite REAL
+    assert(!kboot_ddd::is_err(kboot_orm::db_exec(db, "CREATE TABLE low_t (k TEXT PRIMARY KEY, r REAL, n TEXT)")));
+    let lst = kboot_orm::db_prepare_fast(db, "INSERT INTO low_t (k, r, n) VALUES (?, ?, ?)");
+    assert(lst != 0);
+    assert(kboot_orm::sqlite_bind_text(lst, 1, "r1") == kboot_orm::SQLITE_OK);
+    assert(kboot_orm::sqlite_bind_real(lst, 2, 1.5) == kboot_orm::SQLITE_OK);
+    assert(kboot_orm::sqlite_bind_null(lst, 3) == kboot_orm::SQLITE_OK);
+    assert(kboot_orm::sqlite_step(lst) == kboot_orm::SQLITE_DONE);
+    kboot_orm::sqlite_finalize(lst);
+    // Insert Inf REAL via 1e999 to verify non-finite REAL -> null in sqlite_row_json
+    assert(!kboot_ddd::is_err(kboot_orm::db_exec(db, "INSERT INTO low_t (k, r, n) VALUES ('inf', 1e999, 'x')")));
+    let qst, eqst = kboot_orm::db_prepare(db, "SELECT k, r, n FROM low_t ORDER BY k");
+    assert(!kboot_ddd::is_err(eqst));
+    assert(kboot_orm::sqlite_col_count(qst) == 3);
+    var cn0: u8[>..] = [];
+    kboot_orm::sqlite_col_name(qst, 0, cn0);
+    assert(cn0[..] == "k");
+    assert(kboot_orm::sqlite_step(qst) == kboot_orm::SQLITE_ROW);
+    let _ = kboot_orm::sqlite_col_type(qst, 1);
+    let _ = kboot_orm::sqlite_col_real(qst, 1);
+    kboot_orm::sqlite_finalize(qst);
+
+    let qst2, _ = kboot_orm::db_prepare(db, "SELECT k, r, n FROM low_t ORDER BY k");
+    var rj_out: u8[>..] = [];
+    let rn = kboot_orm::rows_to_json(qst2, rj_out);
+    kboot_orm::sqlite_finalize(qst2);
+    assert(rn == 2 && find(rj_out, "\"r\":null") >= 0);
+
+    var rj2: u8[>..] = [];
+    let rn2 = kboot_orm::db_query_rows_json(db, "SELECT k, r FROM low_t", rj2);
+    assert(rn2 == 2);
+    var ti_out: u8[>..] = [];
+    assert(!kboot_orm::db_query_text_i64(db, "SELECT k FROM low_t WHERE rowid = ?1", 999999, 0, ti_out));
+    assert(kboot_orm::db_query_text_i64(db, "SELECT k FROM low_t WHERE rowid = ?1", 1, 0, ti_out) && ti_out.len > 0);
+    assert(kboot_orm::db_cache_misses(db) >= 0);
+
+    var qbs = kboot_orm::QueryBuilder { .. };
+    kboot_orm::qb_from(qbs, "low_t");
+    kboot_orm::qb_select(qbs, "k, r");
+    var qbs_json: u8[>..] = [];
+    let qbs_n, e_qbs = kboot_orm::qb_exec_json(db, qbs, qbs_json);
+    assert(qbs_n == 2 && !kboot_ddd::is_err(e_qbs));
+
+    // sqlite_job_complete_fast path
+    assert(!kboot_ddd::is_err(kboot_orm::db_exec(db, "CREATE TABLE IF NOT EXISTS _kboot_jobs (id TEXT PRIMARY KEY, queue TEXT, job_name TEXT, payload_json TEXT, status TEXT, attempts INTEGER, max_retries INTEGER, available_at_ms INTEGER, lease_expires_at_ms INTEGER, lease_epoch INTEGER, batch_id TEXT, chain_next_id TEXT, last_error TEXT, created_at_ms INTEGER, completed_at_ms INTEGER DEFAULT 0); INSERT INTO _kboot_jobs VALUES ('jf1','q','n','{}','running',1,3,0,99999,1,'','','',1,0);")));
+    assert(kboot_orm::sqlite_job_complete_fast(db.handle, "jf1", 1, 2000) == 1);
+
+    // Wave-2 coverage Part C: SQLite error paths (open fail, exec fail, tx errors, invalid CAS/QB, readonly errors)
+    let _, e_bad_open = kboot_orm::db_open_sqlite("/nonexistent_kboot_dir_xyz/nope.db");
+    assert(kboot_ddd::is_err(e_bad_open));
+    assert(kboot_ddd::is_err(kboot_orm::db_exec(db, "SELECT * FROM table_does_not_exist_999;")));
+    assert(kboot_ddd::is_err(kboot_orm::db_commit(db)));
+    assert(kboot_ddd::is_err(kboot_orm::db_rollback(db)));
+    assert(kboot_ddd::is_err(kboot_orm::db_savepoint(db, "bad;name")));
+    assert(kboot_ddd::is_err(kboot_orm::db_release_savepoint(db, "bad;name")));
+    assert(kboot_ddd::is_err(kboot_orm::db_rollback_to(db, "bad;name")));
+    assert(kboot_ddd::is_err(kboot_orm::db_release_savepoint(db, "no_such_sp")));
+    assert(kboot_ddd::is_err(kboot_orm::db_rollback_to(db, "no_such_sp")));
+    var cas_bad = kboot_ddd::aggregate_reconstitute("c1", 1, 10, 10, 0);
+    assert(kboot_ddd::is_err(kboot_orm::db_cas_version(db, "bad;tbl", cas_bad)));
+    assert(kboot_ddd::is_err(kboot_orm::db_cas_version(db, "cas_t", cas_bad))); // not touched
+    var bad_col_qb = kboot_orm::QueryBuilder { .. };
+    kboot_orm::qb_from(bad_col_qb, "workspaces");
+    kboot_orm::qb_select(bad_col_qb, "id; DROP TABLE x");
+    assert(kboot_ddd::is_err(kboot_orm::qb_validate(bad_col_qb)));
+    var bad_ord_qb = kboot_orm::QueryBuilder { .. };
+    kboot_orm::qb_from(bad_ord_qb, "workspaces");
+    kboot_orm::qb_order_by(bad_ord_qb, "id; DROP", false);
+    assert(kboot_ddd::is_err(kboot_orm::qb_validate(bad_ord_qb)));
+
+    assert(!kboot_ddd::is_err(kboot_orm::db_exec(db, "PRAGMA query_only = ON;")));
+    assert(kboot_ddd::is_err(kboot_orm::cache_put(db, "ro_k", "v", 1000, 5000)));
+    assert(!kboot_orm::cache_forget(db, "ro_k"));
+    let _, e_cinc = kboot_orm::cache_increment(db, "ro_k", 1, 5000, 1000);
+    assert(kboot_ddd::is_err(e_cinc));
+    var ro_lk = kboot_orm::DistributedLock { .. };
+    let _, e_rolk = kboot_orm::lock_acquire(db, "ro_l", 1000, 5000, ro_lk);
+    assert(kboot_ddd::is_err(e_rolk));
+    assert(!kboot_ddd::is_err(kboot_orm::db_exec(db, "PRAGMA query_only = OFF;")));
+
+    // Wave-3 ORM push to >95%: migration failure rollbacks, empty qb_exec_json/qb_first_json, readonly qb_delete/cas
+    let _, e_mbad = kboot_orm::run_migration(db, "999_bad", "bad", "CREATE TABLE broken_sql(;");
+    assert(kboot_ddd::is_err(e_mbad));
+    let _, e_mcbad = kboot_orm::run_migration_checked(db, "998_bad", "bad2", "CREATE TABLE broken_sql(;", "sha256:bad");
+    assert(kboot_ddd::is_err(e_mcbad));
+    let _, e_rb_bad = kboot_orm::rollback_migration(db, "100_untracked", "DROP TABLE nope_table_999;");
+    assert(kboot_ddd::is_err(e_rb_bad));
+    let rb_miss, e_rb_miss = kboot_orm::rollback_migration(db, "never_applied_999", "SELECT 1;");
+    assert(!rb_miss && !kboot_ddd::is_err(e_rb_miss));
+
+    assert(!kboot_ddd::is_err(kboot_orm::db_exec(db, "CREATE TABLE empty_qb_t (id TEXT PRIMARY KEY)")));
+    var eqb = kboot_orm::QueryBuilder { .. };
+    kboot_orm::qb_from(eqb, "empty_qb_t");
+    var ej_out: u8[>..] = [];
+    let en, e_eq = kboot_orm::qb_exec_json(db, eqb, ej_out);
+    assert(en == 0 && !kboot_ddd::is_err(e_eq));
+    let ef, e_ef = kboot_orm::qb_first_json(db, eqb, ej_out);
+    assert(!ef && !kboot_ddd::is_err(e_ef));
+
+    assert(!kboot_ddd::is_err(kboot_orm::db_exec(db, "PRAGMA query_only = ON;")));
+    let _, e_del_ro = kboot_orm::qb_delete(db, eqb);
+    assert(kboot_ddd::is_err(e_del_ro));
+    var cas_ro = kboot_ddd::aggregate_reconstitute("c1", 1, 10, 10, 0);
+    kboot_ddd::aggregate_touch(cas_ro);
+    assert(kboot_ddd::is_err(kboot_orm::db_cas_version(db, "cas_t", cas_ro)));
+    let _, e_mr_ro = kboot_orm::run_migration(db, "997_ro", "ro", "SELECT 1;");
+    assert(kboot_ddd::is_err(e_mr_ro));
+    assert(!kboot_ddd::is_err(kboot_orm::db_exec(db, "PRAGMA query_only = OFF;")));
+
+    // Wave-4 final ORM polish: >64-byte SCRAM password (pg_hmac_sha256 long-key branch),
+    // migration INSERT trigger rollbacks, readonly sqlite_job_claim_fast & sqlite_lock_acquire_fast
+    let long_pg_pw = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+    var lcf: u8[>..] = []; var lsig: u8[>..] = [];
+    assert(kboot_orm::pg_scram_compute_final(long_pg_pw, "cnonce1", "n=,r=cnonce1", "r=cnonce1s,s=c2FsdDEyMzQ=,i=4096", lcf, lsig));
+    assert(lsig.len > 0);
+
+    assert(!kboot_ddd::is_err(kboot_orm::db_exec(db, "CREATE TEMP TRIGGER trig_mig_ins BEFORE INSERT ON _kboot_migrations BEGIN SELECT RAISE(ABORT, 'inj_mig'); END;")));
+    let _, e_mi1 = kboot_orm::run_migration(db, "995_mig", "mig", "SELECT 1;");
+    assert(kboot_ddd::is_err(e_mi1));
+    let _, e_mi2 = kboot_orm::run_migration_checked(db, "994_mig", "mig2", "SELECT 1;", "sha256:x");
+    assert(kboot_ddd::is_err(e_mi2));
+    assert(!kboot_ddd::is_err(kboot_orm::db_exec(db, "DROP TRIGGER trig_mig_ins;")));
+
+    assert(!kboot_ddd::is_err(kboot_orm::db_exec(db, "CREATE TEMP TRIGGER trig_mig_del BEFORE DELETE ON _kboot_migrations BEGIN SELECT RAISE(ABORT, 'inj_mdel'); END;")));
+    let _, e_md = kboot_orm::rollback_migration(db, "100_untracked", "SELECT 1;");
+    assert(kboot_ddd::is_err(e_md));
+    assert(!kboot_ddd::is_err(kboot_orm::db_exec(db, "DROP TRIGGER trig_mig_del;")));
+
+    // Readonly low-level fast lock/job paths
+    assert(!kboot_ddd::is_err(kboot_orm::db_exec(db, "PRAGMA query_only = ON;")));
+    assert(kboot_orm::sqlite_lock_acquire_fast(db.handle, "lk_ro", "tok_ro", 6000, 1000) < 0);
+    var meta_ro: i64[3] = [0, 0, 0];
+    var jid_ro: u8[>..] = []; var jn_ro: u8[>..] = []; var jp_ro: u8[>..] = []; var jb_ro: u8[>..] = []; var jc_ro: u8[>..] = [];
+    assert(kboot_orm::sqlite_job_claim_fast(db.handle, "q", 1000, 5000, meta_ro, jid_ro, jn_ro, jp_ro, jb_ro, jc_ro) <= 0);
+    assert(!kboot_ddd::is_err(kboot_orm::db_exec(db, "PRAGMA query_only = OFF;")));
 
     // Pass-5 regressions: nested tx auto-rollback recovery (tx_depth >= 2), outbox_mark_failed max_attempts<=0,
     // and outbox_claim_next_bounded dead-lettering stranded pending rows with attempts >= max_attempts
@@ -268,8 +464,8 @@ fn main() {
 
     // Unified PostgreSQL URL parsing, SQL translation, float parsing, wire helpers & db_open_url
     var u_h: u8[>..] = []; var u_p: i32 = 0; var u_u: u8[>..] = []; var u_pw: u8[>..] = []; var u_db: u8[>..] = [];
-    assert(kboot_orm::pg_parse_url("postgresql://example:s%40cr3t@10.0.0.5:15432/example_db?sslmode=disable", u_h, u_p, u_u, u_pw, u_db));
-    assert(u_h[..] == "10.0.0.5" && u_p == 15432 && u_u[..] == "example" && u_pw[..] == "s@cr3t" && u_db[..] == "example_db");
+    assert(kboot_orm::pg_parse_url("postgresql://kspace:s%40cr3t@10.0.0.5:15432/kspace_db?sslmode=disable", u_h, u_p, u_u, u_pw, u_db));
+    assert(u_h[..] == "10.0.0.5" && u_p == 15432 && u_u[..] == "kspace" && u_pw[..] == "s@cr3t" && u_db[..] == "kspace_db");
     assert(kboot_orm::pg_parse_url("postgres://pg.local/app", u_h, u_p, u_u, u_pw, u_db));
     assert(u_h[..] == "pg.local" && u_p == 5432 && u_u[..] == "postgres" && u_db[..] == "app");
     assert(!kboot_orm::pg_parse_url("postgresql://no_db_host", u_h, u_p, u_u, u_pw, u_db));
@@ -294,6 +490,90 @@ fn main() {
 
     var db_mem, e_mem = kboot_orm::db_open_url("sqlite://:memory:");
     assert(!kboot_ddd::is_err(e_mem) && db_mem.driver[..] == "sqlite");
+
+    // Fluent UFCS QueryBuilder chaining E2E verification
+    assert(!kboot_ddd::is_err(kboot_orm::db_exec(db_mem, "CREATE TABLE fluent_items (id INTEGER PRIMARY KEY, name TEXT, tier TEXT, score INTEGER);")));
+    assert(!kboot_ddd::is_err(kboot_orm::db_exec(db_mem, "INSERT INTO fluent_items (id, name, tier, score) VALUES (1, 'alpha', 'pro', 95), (2, 'beta', 'pro', 85), (3, 'gamma', 'free', 99);")));
+    var fqb = kboot_orm::QueryBuilder { .. };
+    var fsql: u8[>..] = [];
+    fqb.from("fluent_items")
+        .select("id, name, score")
+        .where("tier", "=", "pro")
+        .where_eq("tier", "pro")
+        .where_int("score", ">=", 80)
+        .where_in("name", "alpha,beta")
+        .order_by("score", true)
+        .limit(10)
+        .offset(0)
+        .build_select(fsql);
+    assert(!kboot_ddd::is_err(fqb.validate()));
+    assert(find(fsql, "ORDER BY score DESC LIMIT 10 OFFSET 0") >= 0);
+
+    var fj: u8[>..] = [];
+    let fn_rows, fe1 = fqb.exec_json(db_mem, fj);
+    assert(!kboot_ddd::is_err(fe1) && fn_rows == 2 && find(fj, "\"alpha\"") >= 0);
+
+    var ff: u8[>..] = [];
+    let f_found, fe2 = fqb.first_json(db_mem, ff);
+    assert(!kboot_ddd::is_err(fe2) && f_found && find(ff, "\"alpha\"") >= 0);
+
+    let f_cnt, fe3 = fqb.count(db_mem);
+    assert(!kboot_ddd::is_err(fe3) && f_cnt == 2);
+
+    var fp: u8[>..] = [];
+    let fp_n, fe4 = fqb.paginate_json(db_mem, 1, 1, fp);
+    assert(!kboot_ddd::is_err(fe4) && fp_n == 1 && find(fp, "\"total\":2") >= 0);
+
+    let f_del, fe5 = fqb.from("fluent_items").where_eq("name", "beta").delete(db_mem);
+    assert(!kboot_ddd::is_err(fe5) && f_del == 1);
+
+    // Conditional QueryBuilder + scoped db.transaction() + db.with_lock()
+    fqb.from("fluent_items")
+        .where_if(false, "tier", "=", "never")
+        .where_if(true, "tier", "=", "pro")
+        .where_eq_if(false, "name", "skip")
+        .where_eq_if(true, "name", "alpha")
+        .where_int_if(false, "score", ">", 999)
+        .where_int_if(true, "score", ">=", 90)
+        .order_asc("id")
+        .order_desc("score")
+        .page(1, 5);
+    let c_cond, e_cond = fqb.count(db_mem);
+    assert(e_cond.is_ok() && c_cond == 1);
+
+    let tx_rb = db_mem.transaction() {
+        db_mem.exec("INSERT INTO fluent_items (id, name, tier, score) VALUES (99, 'rolled', 'pro', 50);")
+            .and_then() { kboot_ddd::err_conflict("abort", "force rollback") }
+    };
+    assert(tx_rb.is_err());
+    let cnt_after_rb, _ = fqb.from("fluent_items").where_eq("name", "rolled").count(db_mem);
+    assert(cnt_after_rb == 0);
+
+    let tx_ok = db_mem.transaction() {
+        db_mem.exec("INSERT INTO fluent_items (id, name, tier, score) VALUES (100, 'committed', 'pro', 77);")
+    };
+    assert(tx_ok.is_ok());
+    let cnt_after_ok, _ = fqb.from("fluent_items").where_eq("name", "committed").count(db_mem);
+    assert(cnt_after_ok == 1);
+
+    assert(kboot_orm::init_cache_and_lock_tables(db_mem).is_ok());
+    var lck_ran = false;
+    let lerr = db_mem.with_lock("job:fluent", 5000, 1000) { lck =>
+        lck_ran = lck.lease_epoch > 0;
+        // Re-entering same lock while held must fail with lock_busy conflict
+        let nested = db_mem.with_lock("job:fluent", 5000, 1000) { _ => kboot_ddd::ok_err() };
+        assert(nested.is_err());
+        kboot_ddd::ok_err()
+    };
+    assert(lerr.is_ok() && lck_ran);
+    // Lock was automatically released by defer -> acquiring again succeeds!
+    assert(db_mem.with_lock("job:fluent", 5000, 1001) { _ => kboot_ddd::ok_err() }.is_ok());
+    // Invalid lock TTL propagates error
+    assert(db_mem.with_lock("job:fluent", 0, 1001) { _ => kboot_ddd::ok_err() }.is_err());
+    // Scoped insert<T> helper on Db
+    assert(db_mem.exec(ddl[..]).is_ok());
+    assert(db_mem.insert(WorkspaceModel { id: "ws_fl_1", slug: "fl-ws", name: "Fluent WS", version: 1 }).is_ok());
+
     kboot_orm::db_close(db_mem);
     let _, e_bad_pg = kboot_orm::db_open_url("postgresql://bad_url_no_db");
     assert(kboot_ddd::is_err(e_bad_pg));

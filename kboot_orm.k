@@ -35,6 +35,7 @@ let SQLITE_TYPE_FLOAT: i32 = 2;
 let SQLITE_TYPE_TEXT: i32 = 3;
 let SQLITE_TYPE_BLOB: i32 = 4;
 let SQLITE_TYPE_NULL: i32 = 5;
+let SQLITE_OPEN_READONLY: i32 = 1;
 let SQLITE_OPEN_READWRITE_CREATE: i32 = 6; // SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
 let SQLITE_TRANSIENT: u64 = 0xFFFFFFFFFFFFFFFF;
 
@@ -63,6 +64,9 @@ extern "sqlite3" {
     fn raw_sqlite3_changes(db: u64) -> i32 = "sqlite3_changes";
     fn raw_sqlite3_errmsg(db: u64) -> u64 = "sqlite3_errmsg";
     fn raw_sqlite3_get_autocommit(db: u64) -> i32 = "sqlite3_get_autocommit";
+    fn raw_sqlite3_backup_init(pDest: u64, zDestName: const u8&, pSource: u64, zSourceName: const u8&) -> u64 = "sqlite3_backup_init";
+    fn raw_sqlite3_backup_step(p: u64, nPage: i32) -> i32 = "sqlite3_backup_step";
+    fn raw_sqlite3_backup_finish(p: u64) -> i32 = "sqlite3_backup_finish";
 }
 
 // ---------------------------------------------------------------------------
@@ -207,12 +211,12 @@ fn sqlite_errmsg(db_h: u64, out: u8[>..]&) -> i32 {
     return 1;
 }
 
-fn sqlite_open_raw(path: const u8[:], err_out: u8[>..]&) -> u64 {
+fn sqlite_open_raw(path: const u8[:], err_out: u8[>..]&, readonly: bool = false) -> u64 {
     var cpath: u8[>..] = [];
     cpath.append(path);
     cpath.push(0);
     var raw: u64 = 0;
-    let rc = raw_sqlite3_open_v2(cpath[0], raw, SQLITE_OPEN_READWRITE_CREATE, 0);
+    let rc = raw_sqlite3_open_v2(cpath[0], raw, if readonly { SQLITE_OPEN_READONLY } else { SQLITE_OPEN_READWRITE_CREATE }, 0);
     if rc != SQLITE_OK || raw == 0 {
         if raw != 0 {
             let p = raw_sqlite3_errmsg(raw);
@@ -224,8 +228,10 @@ fn sqlite_open_raw(path: const u8[:], err_out: u8[>..]&) -> u64 {
         return 0;
     }
     let _ = raw_sqlite3_busy_timeout(raw, 5000);
-    let pragmas = "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;\0";
-    let _ = raw_sqlite3_exec(raw, pragmas[0], 0, 0, 0);
+    if !readonly {
+        let pragmas = "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;\0";
+        let _ = raw_sqlite3_exec(raw, pragmas[0], 0, 0, 0);
+    }
 
     let mu = ffi::mutex_new();
     orm_lock_acquire();
@@ -310,6 +316,94 @@ fn sqlite_exec_raw(db_h: u64, sql: const u8[:], err_out: u8[>..]&) -> i32 {
         if p != 0 { let _ = ffi::cstr(p, err_out); }
     }
     return rc;
+}
+
+// Crash-consistent online SQLite backup from an open handle into `dst_path`.
+fn db_backup_to_file(db: const Db&, dst_path: const u8[:]) -> kboot_ddd::DomainError {
+    if db.handle == 0 || db.handle > 32 || dst_path.len == 0 {
+        return kboot_ddd::err_validation("db_backup", "invalid database or destination path");
+    }
+    let idx = (db.handle - 1) as i64;
+    var src_raw: u64 = 0;
+    var mu: u64 = 0;
+    orm_lock_acquire();
+    if g_orm_pool[idx].active && !g_orm_pool[idx].is_pg {
+        src_raw = g_orm_pool[idx].raw_db;
+        mu = g_orm_pool[idx].mu;
+    }
+    orm_lock_release();
+    if src_raw == 0 { return kboot_ddd::err_infra("db_backup", "sqlite connection closed"); }
+    var cpath: u8[>..] = []; cpath.append(dst_path); cpath.push(0);
+    var dst_raw: u64 = 0;
+    if raw_sqlite3_open_v2(cpath[0], dst_raw, SQLITE_OPEN_READWRITE_CREATE, 0) != SQLITE_OK || dst_raw == 0 {
+        if dst_raw != 0 { let _ = raw_sqlite3_close_v2(dst_raw); }
+        return kboot_ddd::err_infra("db_backup", "failed to open backup target");
+    }
+    let _ = raw_sqlite3_busy_timeout(dst_raw, 5000);
+    var main_nm: u8[5] = [109, 97, 105, 110, 0]; // "main"
+    if mu != 0 { ffi::mutex_lock(mu); }
+    let bk = raw_sqlite3_backup_init(dst_raw, main_nm[0], src_raw, main_nm[0]);
+    var rc: i32 = 1;
+    if bk != 0 {
+        for _ in 50 {
+            rc = raw_sqlite3_backup_step(bk, -1);
+            if rc != SQLITE_BUSY && rc != SQLITE_LOCKED { break; }
+            sleep_ms(10);
+        }
+        let fin = raw_sqlite3_backup_finish(bk);
+        if rc == SQLITE_DONE && fin == SQLITE_OK { rc = SQLITE_OK; }
+    }
+    if mu != 0 { ffi::mutex_unlock(mu); }
+    let _ = raw_sqlite3_close_v2(dst_raw);
+    if rc != SQLITE_OK { return kboot_ddd::err_infra("db_backup", "sqlite3_backup failed"); }
+    return kboot_ddd::ok_err();
+}
+
+// Atomically restore an open SQLite handle in-place from a snapshot file (`src_path`).
+fn db_restore_from_file(db: const Db&, src_path: const u8[:]) -> kboot_ddd::DomainError {
+    if db.handle == 0 || db.handle > 32 || src_path.len == 0 {
+        return kboot_ddd::err_validation("db_restore", "invalid database or source path");
+    }
+    let idx = (db.handle - 1) as i64;
+    var dst_raw: u64 = 0;
+    var mu: u64 = 0;
+    orm_lock_acquire();
+    if g_orm_pool[idx].active && !g_orm_pool[idx].is_pg {
+        dst_raw = g_orm_pool[idx].raw_db;
+        mu = g_orm_pool[idx].mu;
+    }
+    orm_lock_release();
+    if dst_raw == 0 { return kboot_ddd::err_infra("db_restore", "sqlite connection closed"); }
+    var cpath: u8[>..] = []; cpath.append(src_path); cpath.push(0);
+    var src_raw: u64 = 0;
+    if raw_sqlite3_open_v2(cpath[0], src_raw, SQLITE_OPEN_READONLY, 0) != SQLITE_OK || src_raw == 0 {
+        if src_raw != 0 { let _ = raw_sqlite3_close_v2(src_raw); }
+        return kboot_ddd::err_infra("db_restore", "failed to open snapshot source");
+    }
+    let _ = raw_sqlite3_busy_timeout(src_raw, 5000);
+    var main_nm: u8[5] = [109, 97, 105, 110, 0];
+    if mu != 0 { ffi::mutex_lock(mu); }
+    for i in 64 {
+        if g_orm_pool[idx].cache[i].stmt != 0 && !g_orm_pool[idx].cache[i].in_use {
+            let _ = raw_sqlite3_finalize(g_orm_pool[idx].cache[i].stmt);
+            g_orm_pool[idx].cache[i] = StmtCacheSlot { .. };
+        }
+    }
+    let bk = raw_sqlite3_backup_init(dst_raw, main_nm[0], src_raw, main_nm[0]);
+    var rc: i32 = 1;
+    if bk != 0 {
+        for _ in 100 {
+            rc = raw_sqlite3_backup_step(bk, -1);
+            if rc != SQLITE_BUSY && rc != SQLITE_LOCKED { break; }
+            sleep_ms(10);
+        }
+        let fin = raw_sqlite3_backup_finish(bk);
+        if rc == SQLITE_DONE && fin == SQLITE_OK { rc = SQLITE_OK; }
+    }
+    if mu != 0 { ffi::mutex_unlock(mu); }
+    let _ = raw_sqlite3_close_v2(src_raw);
+    if rc != SQLITE_OK { return kboot_ddd::err_infra("db_restore", "sqlite3_backup restore failed"); }
+    return kboot_ddd::ok_err();
 }
 
 fn sqlite_prepare_fast(db_h: u64, sql: const u8[:]) -> u64 {
@@ -800,79 +894,87 @@ fn sqlite_tx_rollback_raw(db_h: u64) -> i32 {
 }
 
 fn sqlite_lock_acquire_fast(db_h: u64, name: const u8[:], tok: const u8[:], exp_ms: i64, now_ms: i64) -> i64 {
-    let raw = orm_raw_db(db_h);
-    if raw == 0 { return -1; }
-    let beg = "BEGIN IMMEDIATE;\0";
-    let com = "COMMIT;\0";
-    let rbk = "ROLLBACK;\0";
-    if raw_sqlite3_exec(raw, beg[0], 0, 0, 0) != SQLITE_OK { return -1; }
+    if !orm_conn_active(db_h) { return -1; }
+    if sqlite_tx_begin_raw(db_h) != SQLITE_OK { return -1; }
 
     let sel = sqlite_prepare_fast(db_h, "SELECT lease_epoch, expires_at_ms FROM _kboot_locks WHERE name = ? LIMIT 1");
-    if sel == 0 { let _ = raw_sqlite3_exec(raw, rbk[0], 0, 0, 0); return -1; }
+    if sel == 0 { let _ = sqlite_tx_rollback_raw(db_h); return -1; }
     let _ = sqlite_bind_text(sel, 1, name);
-    let rc = raw_sqlite3_step(sel);
+    let rc = sqlite_step(sel);
     var exists = false;
     var cur_ep: i64 = 0;
     var cur_exp: i64 = 0;
     if rc == SQLITE_ROW {
         exists = true;
-        cur_ep = raw_sqlite3_column_int64(sel, 0);
-        cur_exp = raw_sqlite3_column_int64(sel, 1);
+        cur_ep = sqlite_col_int(sel, 0);
+        cur_exp = sqlite_col_int(sel, 1);
+    } else if rc != SQLITE_DONE {
+        sqlite_finalize(sel);
+        let _ = sqlite_tx_rollback_raw(db_h);
+        return -1;
     }
     sqlite_finalize(sel);
 
     if !exists {
         let ins = sqlite_prepare_fast(db_h,
             "INSERT INTO _kboot_locks (name, owner_token, lease_epoch, expires_at_ms) VALUES (?, ?, 1, ?)");
-        if ins == 0 { let _ = raw_sqlite3_exec(raw, rbk[0], 0, 0, 0); return -1; }
+        if ins == 0 { let _ = sqlite_tx_rollback_raw(db_h); return -1; }
         let _ = sqlite_bind_text(ins, 1, name);
         let _ = sqlite_bind_text(ins, 2, tok);
         let _ = sqlite_bind_int(ins, 3, exp_ms);
-        let irc = raw_sqlite3_step(ins);
+        let irc = sqlite_step(ins);
         sqlite_finalize(ins);
-        if irc != SQLITE_DONE { let _ = raw_sqlite3_exec(raw, rbk[0], 0, 0, 0); return -1; }
-        let _ = raw_sqlite3_exec(raw, com[0], 0, 0, 0);
+        if irc != SQLITE_DONE { let _ = sqlite_tx_rollback_raw(db_h); return -1; }
+        if sqlite_tx_commit_raw(db_h) != SQLITE_OK {
+            return -1;
+        }
         return 1;
     }
 
     if cur_exp > now_ms {
-        let _ = raw_sqlite3_exec(raw, rbk[0], 0, 0, 0);
+        let _ = sqlite_tx_rollback_raw(db_h);
         return 0;
     }
 
     let next_ep = cur_ep + 1;
     let upd = sqlite_prepare_fast(db_h,
         "UPDATE _kboot_locks SET owner_token = ?, lease_epoch = ?, expires_at_ms = ? WHERE name = ? AND lease_epoch = ? AND expires_at_ms <= ?");
-    if upd == 0 { let _ = raw_sqlite3_exec(raw, rbk[0], 0, 0, 0); return -1; }
+    if upd == 0 { let _ = sqlite_tx_rollback_raw(db_h); return -1; }
     let _ = sqlite_bind_text(upd, 1, tok);
     let _ = sqlite_bind_int(upd, 2, next_ep);
     let _ = sqlite_bind_int(upd, 3, exp_ms);
     let _ = sqlite_bind_text(upd, 4, name);
     let _ = sqlite_bind_int(upd, 5, cur_ep);
     let _ = sqlite_bind_int(upd, 6, now_ms);
-    let _ = raw_sqlite3_step(upd);
+    let urc = sqlite_step(upd);
     sqlite_finalize(upd);
-    let chg = raw_sqlite3_changes(raw);
+    if urc != SQLITE_DONE {
+        let _ = sqlite_tx_rollback_raw(db_h);
+        return -1;
+    }
+    let chg = sqlite_changes(db_h);
     if chg > 0 {
-        let _ = raw_sqlite3_exec(raw, com[0], 0, 0, 0);
+        if sqlite_tx_commit_raw(db_h) != SQLITE_OK {
+            return -1;
+        }
         return next_ep;
     }
-    let _ = raw_sqlite3_exec(raw, rbk[0], 0, 0, 0);
+    let _ = sqlite_tx_rollback_raw(db_h);
     return 0;
 }
 
 fn sqlite_lock_release_fast(db_h: u64, name: const u8[:], tok: const u8[:], epoch: i64) -> i32 {
-    let raw = orm_raw_db(db_h);
-    if raw == 0 { return 0; }
+    if !orm_conn_active(db_h) || tok.len == 0 { return 0; }
     let upd = sqlite_prepare_fast(db_h,
         "UPDATE _kboot_locks SET owner_token = '', expires_at_ms = 0 WHERE name = ? AND owner_token = ? AND lease_epoch = ?");
     if upd == 0 { return 0; }
     let _ = sqlite_bind_text(upd, 1, name);
     let _ = sqlite_bind_text(upd, 2, tok);
     let _ = sqlite_bind_int(upd, 3, epoch);
-    let _ = raw_sqlite3_step(upd);
+    let urc = sqlite_step(upd);
     sqlite_finalize(upd);
-    return if raw_sqlite3_changes(raw) > 0 { 1 } else { 0 };
+    if urc != SQLITE_DONE { return 0; }
+    return if sqlite_changes(db_h) > 0 { 1 } else { 0 };
 }
 
 fn sqlite_job_enqueue_fast(db_h: u64, id: const u8[:], queue: const u8[:], job_name: const u8[:],
@@ -890,78 +992,81 @@ fn sqlite_job_enqueue_fast(db_h: u64, id: const u8[:], queue: const u8[:], job_n
     let _ = sqlite_bind_text(ins, 6, batch_id);
     let _ = sqlite_bind_int(ins, 7, avail_ms);
     let _ = sqlite_bind_int(ins, 8, now_ms);
-    return if raw_sqlite3_step(ins) == SQLITE_DONE { 0 } else { 1 };
+    return if sqlite_step(ins) == SQLITE_DONE { 0 } else { 1 };
 }
 
 fn sqlite_job_claim_fast(db_h: u64, queue: const u8[:], now_ms: i64, lease_ms: i64,
                          meta_out: i64[3]&, id_out: u8[>..]&, name_out: u8[>..]&,
                          pay_out: u8[>..]&, bat_out: u8[>..]&, chn_out: u8[>..]&) -> i32 {
-    let raw = orm_raw_db(db_h);
-    if raw == 0 { return -1; }
-    let beg = "BEGIN IMMEDIATE;\0";
-    let com = "COMMIT;\0";
-    let rbk = "ROLLBACK;\0";
-    if raw_sqlite3_exec(raw, beg[0], 0, 0, 0) != SQLITE_OK { return -1; }
+    if !orm_conn_active(db_h) || lease_ms <= 0 { return -1; }
+    if sqlite_tx_begin_raw(db_h) != SQLITE_OK { return -1; }
 
     let sel = sqlite_prepare_fast(db_h,
-        "SELECT id, job_name, payload_json, attempts, max_retries, lease_epoch, batch_id, chain_next_id FROM _kboot_jobs WHERE queue = ? AND status = 'pending' AND available_at_ms <= ? ORDER BY available_at_ms ASC, created_at_ms ASC LIMIT 1");
-    if sel == 0 { let _ = raw_sqlite3_exec(raw, rbk[0], 0, 0, 0); return -1; }
+        "SELECT id, job_name, payload_json, attempts, max_retries, lease_epoch, batch_id, chain_next_id FROM _kboot_jobs WHERE queue = ? AND status = 'pending' AND available_at_ms <= ? AND attempts < max_retries ORDER BY available_at_ms ASC, created_at_ms ASC LIMIT 1");
+    if sel == 0 { let _ = sqlite_tx_rollback_raw(db_h); return -1; }
     let _ = sqlite_bind_text(sel, 1, queue);
     let _ = sqlite_bind_int(sel, 2, now_ms);
-    if raw_sqlite3_step(sel) != SQLITE_ROW {
+    let src = sqlite_step(sel);
+    if src != SQLITE_ROW {
         sqlite_finalize(sel);
-        let _ = raw_sqlite3_exec(raw, rbk[0], 0, 0, 0);
-        return 0;
+        let _ = sqlite_tx_rollback_raw(db_h);
+        return if src == SQLITE_DONE { 0 } else { -1 };
     }
     id_out.clear(); name_out.clear(); pay_out.clear(); bat_out.clear(); chn_out.clear();
     let _ = sqlite_col_text(sel, 0, id_out);
     let _ = sqlite_col_text(sel, 1, name_out);
     let _ = sqlite_col_text(sel, 2, pay_out);
-    let att = raw_sqlite3_column_int64(sel, 3);
-    let max_r = raw_sqlite3_column_int64(sel, 4);
-    let cur_ep = raw_sqlite3_column_int64(sel, 5);
+    let att = sqlite_col_int(sel, 3);
+    let max_r = sqlite_col_int(sel, 4);
+    let cur_ep = sqlite_col_int(sel, 5);
     let _ = sqlite_col_text(sel, 6, bat_out);
     let _ = sqlite_col_text(sel, 7, chn_out);
     sqlite_finalize(sel);
 
     let next_ep = cur_ep + 1;
     let next_att = att + 1;
-    let lease_exp = now_ms + lease_ms;
+    let lease_exp = orm_sat_exp_ms(now_ms, lease_ms);
     let upd = sqlite_prepare_fast(db_h,
         "UPDATE _kboot_jobs SET status = 'running', attempts = ?, lease_epoch = ?, reserved_at_ms = ?, lease_expires_at_ms = ? WHERE id = ? AND status = 'pending' AND lease_epoch = ?");
-    if upd == 0 { let _ = raw_sqlite3_exec(raw, rbk[0], 0, 0, 0); return -1; }
+    if upd == 0 { let _ = sqlite_tx_rollback_raw(db_h); return -1; }
     let _ = sqlite_bind_int(upd, 1, next_att);
     let _ = sqlite_bind_int(upd, 2, next_ep);
     let _ = sqlite_bind_int(upd, 3, now_ms);
     let _ = sqlite_bind_int(upd, 4, lease_exp);
     let _ = sqlite_bind_text(upd, 5, id_out[..]);
     let _ = sqlite_bind_int(upd, 6, cur_ep);
-    let _ = raw_sqlite3_step(upd);
+    let urc = sqlite_step(upd);
     sqlite_finalize(upd);
+    if urc != SQLITE_DONE {
+        let _ = sqlite_tx_rollback_raw(db_h);
+        return -1;
+    }
 
-    if raw_sqlite3_changes(raw) > 0 {
-        let _ = raw_sqlite3_exec(raw, com[0], 0, 0, 0);
+    if sqlite_changes(db_h) > 0 {
+        if sqlite_tx_commit_raw(db_h) != SQLITE_OK {
+            return -1;
+        }
         meta_out[0] = next_att;
         meta_out[1] = max_r;
         meta_out[2] = next_ep;
         return 1;
     }
-    let _ = raw_sqlite3_exec(raw, rbk[0], 0, 0, 0);
+    let _ = sqlite_tx_rollback_raw(db_h);
     return 0;
 }
 
 fn sqlite_job_complete_fast(db_h: u64, id: const u8[:], lease_epoch: i64, now_ms: i64) -> i32 {
-    let raw = orm_raw_db(db_h);
-    if raw == 0 { return 0; }
+    if !orm_conn_active(db_h) { return 0; }
     let upd = sqlite_prepare_fast(db_h,
         "UPDATE _kboot_jobs SET status = 'completed', completed_at_ms = ?, lease_expires_at_ms = 0 WHERE id = ? AND status = 'running' AND lease_epoch = ?");
     if upd == 0 { return 0; }
     let _ = sqlite_bind_int(upd, 1, now_ms);
     let _ = sqlite_bind_text(upd, 2, id);
     let _ = sqlite_bind_int(upd, 3, lease_epoch);
-    let _ = raw_sqlite3_step(upd);
+    let urc = sqlite_step(upd);
     sqlite_finalize(upd);
-    return if raw_sqlite3_changes(raw) > 0 { 1 } else { 0 };
+    if urc != SQLITE_DONE { return 0; }
+    return if sqlite_changes(db_h) > 0 { 1 } else { 0 };
 }
 
 // ---------------------------------------------------------------------------
@@ -973,9 +1078,9 @@ struct Db {
     driver: u8[..15] = "sqlite",
 }
 
-fn db_open_sqlite(path: const u8[:]) -> Db, kboot_ddd::DomainError {
+fn db_open_sqlite(path: const u8[:], readonly: bool = false) -> Db, kboot_ddd::DomainError {
     var err: u8[>..] = [];
-    let h = sqlite_open_raw(path, err);
+    let h = sqlite_open_raw(path, err, readonly);
     if h == 0 {
         return Db { .. }, kboot_ddd::err_infra("db_open_failed", err[..]);
     }
@@ -1641,6 +1746,148 @@ fn qb_paginate_json(db: const Db&, qb: QueryBuilder&, page: i64, per_page: i64,
     return count, kboot_ddd::ok_err();
 }
 
+// Fluent UFCS Chaining API on `QueryBuilder&` (zero-copy `-> QueryBuilder&`)
+fn from(qb: QueryBuilder&, table: const u8[:]) -> QueryBuilder& {
+    qb_from(qb, table);
+    return qb;
+}
+
+fn select(qb: QueryBuilder&, cols: const u8[:]) -> QueryBuilder& {
+    qb_select(qb, cols);
+    return qb;
+}
+
+fn where(qb: QueryBuilder&, col: const u8[:], op: const u8[:], val: const u8[:]) -> QueryBuilder& {
+    qb_where(qb, col, op, val);
+    return qb;
+}
+
+fn where_eq(qb: QueryBuilder&, col: const u8[:], val: const u8[:]) -> QueryBuilder& {
+    qb_where(qb, col, "=", val);
+    return qb;
+}
+
+fn where_int(qb: QueryBuilder&, col: const u8[:], op: const u8[:], val: i64) -> QueryBuilder& {
+    qb_where_int(qb, col, op, val);
+    return qb;
+}
+
+fn where_in(qb: QueryBuilder&, col: const u8[:], csv_vals: const u8[:]) -> QueryBuilder& {
+    qb_where_in(qb, col, csv_vals);
+    return qb;
+}
+
+fn order_by(qb: QueryBuilder&, col: const u8[:], desc: bool = false) -> QueryBuilder& {
+    qb_order_by(qb, col, desc);
+    return qb;
+}
+
+fn limit(qb: QueryBuilder&, n: i64) -> QueryBuilder& {
+    qb_limit(qb, n);
+    return qb;
+}
+
+fn offset(qb: QueryBuilder&, n: i64) -> QueryBuilder& {
+    qb_offset(qb, n);
+    return qb;
+}
+
+fn validate(qb: const QueryBuilder&) -> kboot_ddd::DomainError {
+    return qb_validate(qb);
+}
+
+fn build_select(qb: const QueryBuilder&, sql_out: u8[>..]&) {
+    qb_build_select(qb, sql_out);
+}
+
+fn exec_json(qb: const QueryBuilder&, db: const Db&, json_out: u8[>..]&) -> i64, kboot_ddd::DomainError {
+    return qb_exec_json(db, qb, json_out);
+}
+
+fn first_json(qb: const QueryBuilder&, db: const Db&, json_out: u8[>..]&) -> bool, kboot_ddd::DomainError {
+    return qb_first_json(db, qb, json_out);
+}
+
+fn count(qb: const QueryBuilder&, db: const Db&) -> i64, kboot_ddd::DomainError {
+    return qb_count(db, qb);
+}
+
+fn delete(qb: const QueryBuilder&, db: const Db&) -> i64, kboot_ddd::DomainError {
+    return qb_delete(db, qb);
+}
+
+fn paginate_json(qb: QueryBuilder&, db: const Db&, page: i64, per_page: i64,
+                 json_out: u8[>..]&) -> i64, kboot_ddd::DomainError {
+    return qb_paginate_json(db, qb, page, per_page, json_out);
+}
+
+// Conditional & ergonomic fluent QueryBuilder helpers
+fn where_if(qb: QueryBuilder&, cond: bool, col: const u8[:], op: const u8[:], val: const u8[:]) -> QueryBuilder& {
+    if cond { qb_where(qb, col, op, val); }
+    return qb;
+}
+
+fn where_eq_if(qb: QueryBuilder&, cond: bool, col: const u8[:], val: const u8[:]) -> QueryBuilder& {
+    if cond { qb_where(qb, col, "=", val); }
+    return qb;
+}
+
+fn where_int_if(qb: QueryBuilder&, cond: bool, col: const u8[:], op: const u8[:], val: i64) -> QueryBuilder& {
+    if cond { qb_where_int(qb, col, op, val); }
+    return qb;
+}
+
+fn order_asc(qb: QueryBuilder&, col: const u8[:]) -> QueryBuilder& {
+    qb_order_by(qb, col, false);
+    return qb;
+}
+
+fn order_desc(qb: QueryBuilder&, col: const u8[:]) -> QueryBuilder& {
+    qb_order_by(qb, col, true);
+    return qb;
+}
+
+fn page(qb: QueryBuilder&, page_num: i64, per_page: i64) -> QueryBuilder& {
+    let p = if page_num < 1 { 1 } else { page_num };
+    let pp = clamp(per_page, 1, 500);
+    qb.limit_val = pp;
+    qb.offset_val = (p - 1) * pp;
+    return qb;
+}
+
+// Functional scoped transaction & distributed-lock combinators on `Db`
+fn exec(db: const Db&, sql: const u8[:]) -> kboot_ddd::DomainError {
+    return db_exec(db, sql);
+}
+
+fn insert<T>(db: const Db&, model: T) -> kboot_ddd::DomainError {
+    return insert_model(db, model);
+}
+
+// Scoped transaction: auto-BEGIN, auto-COMMIT on OK, auto-ROLLBACK on any error!
+fn transaction<Body>(db: const Db&) -> kboot_ddd::DomainError {
+    let eb = db_begin(db);
+    if kboot_ddd::is_err(eb) { return eb; }
+    let res = Body();
+    if kboot_ddd::is_err(res) {
+        let _ = db_rollback(db);
+        return res;
+    }
+    return db_commit(db);
+}
+
+// Scoped fenced distributed lock: acquires lock, runs `Body(lock)`, and ALWAYS releases via `defer`!
+fn with_lock<Body>(db: const Db&, name: const u8[:], ttl_ms: i64, now_ms: i64) -> kboot_ddd::DomainError {
+    var lck = DistributedLock { .. };
+    let acquired, err = lock_acquire(db, name, ttl_ms, now_ms, lck);
+    if kboot_ddd::is_err(err) { return err; }
+    if !acquired {
+        return kboot_ddd::err_conflict("lock_busy", "distributed lock is currently held");
+    }
+    defer { let _, _ = lock_release(db, lck); }
+    return Body(lck);
+}
+
 // ---------------------------------------------------------------------------
 // Versioned Schema Migration Runner & DDD Transactional Outbox Persistence
 // ---------------------------------------------------------------------------
@@ -1868,15 +2115,15 @@ fn flush_uow_outbox(db: const Db&, uow: const kboot_ddd::UnitOfWork&) -> i64, kb
         let r = uow.outbox_records[i];
         let payload = kboot_ddd::uow_outbox_payload(uow, i);
         let _ = sqlite_reset(stmt);
-        let _ = sqlite_bind_text(stmt, 1, r.event_id[..]);
-        let _ = sqlite_bind_text(stmt, 2, r.event_type[..]);
-        let _ = sqlite_bind_text(stmt, 3, r.aggregate_type[..]);
-        let _ = sqlite_bind_text(stmt, 4, r.aggregate_id[..]);
-        let _ = sqlite_bind_int(stmt, 5, r.aggregate_version);
-        let _ = sqlite_bind_text(stmt, 6, r.correlation_id[..]);
-        let _ = sqlite_bind_text(stmt, 7, payload);
-        let _ = sqlite_bind_int(stmt, 8, r.occurred_at_ms);
-        if sqlite_step(stmt) != SQLITE_DONE {
+        let bound = sqlite_bind_text(stmt, 1, r.event_id[..]) == SQLITE_OK &&
+                    sqlite_bind_text(stmt, 2, r.event_type[..]) == SQLITE_OK &&
+                    sqlite_bind_text(stmt, 3, r.aggregate_type[..]) == SQLITE_OK &&
+                    sqlite_bind_text(stmt, 4, r.aggregate_id[..]) == SQLITE_OK &&
+                    sqlite_bind_int(stmt, 5, r.aggregate_version) == SQLITE_OK &&
+                    sqlite_bind_text(stmt, 6, r.correlation_id[..]) == SQLITE_OK &&
+                    sqlite_bind_text(stmt, 7, payload) == SQLITE_OK &&
+                    sqlite_bind_int(stmt, 8, r.occurred_at_ms) == SQLITE_OK;
+        if !bound || sqlite_step(stmt) != SQLITE_DONE || sqlite_changes(db.handle) != 1 {
             return written, kboot_ddd::err_infra("outbox_insert_failed", "failed inserting domain event into outbox");
         }
         written += 1;
@@ -3660,7 +3907,9 @@ fn auto_migrate_models(db: const Db&) -> i64, kboot_ddd::DomainError {
 fn insert_model_impl<T>(db: const Db&, model: T, or_replace: bool) -> kboot_ddd::DomainError {
     let tbl = decorator_metadata<Table, T>();
     var sql: u8[>..] = [];
-    if or_replace {
+    var pk: u8[>..] = [];
+    let has_pk = model_pk_col<T>(pk);
+    if or_replace && !has_pk {
         format(sql, "INSERT OR REPLACE INTO ", tbl.name, " (");
     } else {
         format(sql, "INSERT INTO ", tbl.name, " (");
@@ -3680,6 +3929,33 @@ fn insert_model_impl<T>(db: const Db&, model: T, or_replace: bool) -> kboot_ddd:
         sql.push('?');
     }
     sql.push(')');
+    if or_replace && has_pk {
+        format(sql, " ON CONFLICT(", pk[..], ") DO UPDATE SET ");
+        var ucols: i64 = 0;
+        const for <FN, FA, CM> in decorated<Column, T> {
+            if !is_pk_field<T>(FN) {
+                if ucols > 0 { sql.append(", "); }
+                format(sql, CM.name, " = excluded.", CM.name);
+                ucols += 1;
+            }
+        }
+        if ucols == 0 {
+            sql.clear();
+            format(sql, "INSERT INTO ", tbl.name, " (");
+            var c2: i64 = 0;
+            const for <FN, FA, CM> in decorated<Column, T> {
+                if c2 > 0 { sql.append(", "); }
+                sql.append(CM.name);
+                c2 += 1;
+            }
+            sql.append(") VALUES (");
+            for i in c2 {
+                if i > 0 { sql.append(", "); }
+                sql.push('?');
+            }
+            format(sql, ") ON CONFLICT(", pk[..], ") DO NOTHING");
+        }
+    }
 
     let stmt, err = db_prepare(db, sql[..]);
     if kboot_ddd::is_err(err) { return err; }
@@ -3729,7 +4005,9 @@ fn find_by_id_json<T>(db: const Db&, id: const u8[:], out: u8[>..]&) -> bool, kb
     if kboot_ddd::is_err(err) { return false, err; }
     defer sqlite_finalize(stmt);
     let _ = sqlite_bind_text(stmt, 1, id);
-    if sqlite_step(stmt) != SQLITE_ROW {
+    let rc = sqlite_step(stmt);
+    if rc != SQLITE_ROW {
+        if rc != SQLITE_DONE { return false, kboot_ddd::err_infra("model_find_failed", "select by id failed"); }
         return false, kboot_ddd::ok_err();
     }
     row_to_json(stmt, out);
@@ -3747,8 +4025,9 @@ fn delete_by_id<T>(db: const Db&, id: const u8[:]) -> bool, kboot_ddd::DomainErr
     let stmt, err = db_prepare(db, sql[..]);
     if kboot_ddd::is_err(err) { return false, err; }
     let _ = sqlite_bind_text(stmt, 1, id);
-    let _ = sqlite_step(stmt);
+    let rc = sqlite_step(stmt);
     sqlite_finalize(stmt);
+    if rc != SQLITE_DONE { return false, kboot_ddd::err_infra("model_delete_failed", "delete statement failed"); }
     return sqlite_changes(db.handle) > 0, kboot_ddd::ok_err();
 }
 
@@ -3785,10 +4064,6 @@ fn stmt_read_val(stmt: u64, col: i32, target: u32&) { target = sqlite_col_int(st
 fn stmt_read_val(stmt: u64, col: i32, target: bool&) { target = sqlite_col_int(stmt, col) != 0; }
 fn stmt_read_val(stmt: u64, col: i32, target: f64&) { target = sqlite_col_real(stmt, col); }
 fn stmt_read_val(stmt: u64, col: i32, target: f32&) { target = sqlite_col_real(stmt, col) as f32; }
-fn stmt_read_val(stmt: u64, col: i32, target: u8[>..]&) {
-    target.clear();
-    stmt_text(stmt, col, target);
-}
 fn stmt_read_val<S>(stmt: u64, col: i32, target: S&) {
     var tmp: u8[>..] = [];
     stmt_text(stmt, col, tmp);
@@ -3820,7 +4095,9 @@ fn find_by_id<T>(db: const Db&, id: const u8[:], target: T&) -> bool, kboot_ddd:
     if kboot_ddd::is_err(err) { return false, err; }
     defer sqlite_finalize(stmt);
     let _ = sqlite_bind_text(stmt, 1, id);
-    if sqlite_step(stmt) != SQLITE_ROW {
+    let rc = sqlite_step(stmt);
+    if rc != SQLITE_ROW {
+        if rc != SQLITE_DONE { return false, kboot_ddd::err_infra("model_find_failed", "select by id failed"); }
         return false, kboot_ddd::ok_err();
     }
     var cidx: i32 = 0;
@@ -3861,8 +4138,12 @@ fn update_model<T>(db: const Db&, model: T) -> bool, kboot_ddd::DomainError {
             bidx += 1;
         }
     }
+    var bound_pk = false;
     const for <PN, PA, PM> in decorated<PrimaryKey, T> {
-        stmt_bind_val(stmt, bidx, model.PA);
+        if !bound_pk {
+            stmt_bind_val(stmt, bidx, model.PA);
+            bound_pk = true;
+        }
     }
     let rc = sqlite_step(stmt);
     sqlite_finalize(stmt);
@@ -3914,7 +4195,7 @@ fn init_cache_and_lock_tables(db: const Db&) -> kboot_ddd::DomainError {
 }
 
 fn cache_put(db: const Db&, key: const u8[:], value: const u8[:], ttl_ms: i64, now_ms: i64) -> kboot_ddd::DomainError {
-    let exp = if ttl_ms > 0 { now_ms + ttl_ms } else { 0 };
+    let exp = if ttl_ms > 0 { orm_sat_exp_ms(now_ms, ttl_ms) } else { 0 };
     if sqlite_cache_put_fast(db.handle, key, value, exp) != 0 {
         return kboot_ddd::err_infra("cache_put_failed", "failed writing cache entry");
     }
@@ -3929,8 +4210,9 @@ fn cache_forget(db: const Db&, key: const u8[:]) -> bool {
     let stmt, err = db_prepare(db, "DELETE FROM _kboot_cache WHERE key = ?");
     if kboot_ddd::is_err(err) { return false; }
     let _ = sqlite_bind_text(stmt, 1, key);
-    let _ = sqlite_step(stmt);
+    let rc = sqlite_step(stmt);
     sqlite_finalize(stmt);
+    if rc != SQLITE_DONE { return false; }
     return sqlite_changes(db.handle) > 0;
 }
 
@@ -3938,8 +4220,9 @@ fn cache_prune_expired(db: const Db&, now_ms: i64) -> i64 {
     let stmt, err = db_prepare(db, "DELETE FROM _kboot_cache WHERE expires_at_ms > 0 AND expires_at_ms <= ?");
     if kboot_ddd::is_err(err) { return 0; }
     let _ = sqlite_bind_int(stmt, 1, now_ms);
-    let _ = sqlite_step(stmt);
+    let rc = sqlite_step(stmt);
     sqlite_finalize(stmt);
+    if rc != SQLITE_DONE { return 0; }
     return sqlite_changes(db.handle);
 }
 
@@ -3974,18 +4257,21 @@ struct DistributedLock {
 
 fn lock_acquire(db: const Db&, name: const u8[:], ttl_ms: i64, now_ms: i64,
                 lock_out: DistributedLock&) -> bool, kboot_ddd::DomainError {
+    if name.len == 0 || name.len > 127 {
+        return false, kboot_ddd::err_validation("name", "lock name must be 1..127 bytes");
+    }
     if ttl_ms <= 0 {
         return false, kboot_ddd::err_validation("ttl_ms", "lock TTL must be positive");
     }
-    let tok = kboot_ddd::fast_trace_id_trc();
-    let exp = now_ms + ttl_ms;
+    let tok = kboot_ddd::entity_id_new("lck").raw;
+    let exp = orm_sat_exp_ms(now_ms, ttl_ms);
     let epoch = sqlite_lock_acquire_fast(db.handle, name, tok[..], exp, now_ms);
     if epoch < 0 {
         return false, kboot_ddd::err_infra("lock_acquire_failed", "failed acquiring distributed lock");
     }
     if epoch == 0 { return false, kboot_ddd::ok_err(); }
     lock_out = DistributedLock {
-        name: kboot_ddd::clip(name, 127),
+        name: name,
         owner_token: tok,
         lease_epoch: epoch,
         expires_at_ms: exp,
@@ -3998,7 +4284,7 @@ fn lock_renew(db: const Db&, lock: DistributedLock&, ttl_ms: i64, now_ms: i64) -
     if ttl_ms <= 0 {
         return false, kboot_ddd::err_validation("ttl_ms", "lock TTL must be positive");
     }
-    let new_exp = now_ms + ttl_ms;
+    let new_exp = orm_sat_exp_ms(now_ms, ttl_ms);
     let upd, eu = db_prepare(db, """
         UPDATE _kboot_locks
         SET expires_at_ms = ?
@@ -4010,8 +4296,11 @@ fn lock_renew(db: const Db&, lock: DistributedLock&, ttl_ms: i64, now_ms: i64) -
     let _ = sqlite_bind_text(upd, 3, lock.owner_token[..]);
     let _ = sqlite_bind_int(upd, 4, lock.lease_epoch);
     let _ = sqlite_bind_int(upd, 5, now_ms);
-    let _ = sqlite_step(upd);
+    let urc = sqlite_step(upd);
     sqlite_finalize(upd);
+    if urc != SQLITE_DONE {
+        return false, kboot_ddd::err_infra("lock_renew_failed", "failed renewing distributed lock");
+    }
     if sqlite_changes(db.handle) > 0 {
         lock.expires_at_ms = new_exp;
         return true, kboot_ddd::ok_err();
