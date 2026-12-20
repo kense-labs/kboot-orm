@@ -5859,3 +5859,134 @@ fn quota_balance(db: const Db&, account_key: const u8[:], limit_out: i64&,
     avail_out = limit_out - used_out - reserved_out;
     return true;
 }
+
+// ---------------------------------------------------------------------------
+// Idiomatic K `using` / `dispose()` Guards for DB, DbPool, PooledConn,
+// Transactions, Prepared Statements, and Migration Lease Locks
+// (Safe across normal exit, early return, and async task cancellation!)
+// ---------------------------------------------------------------------------
+
+// Direct `using var db = ...;` and `using var pool = ...;` support
+fn dispose(db: Db&) {
+    if db.handle != 0 {
+        db_close(db);
+        db.handle = 0;
+    }
+}
+
+fn dispose(pool: DbPool&) {
+    if pool.ptr != 0 {
+        db_pool_close(pool);
+    }
+}
+
+// Single-value disposable PoolLease (`using var lease = pool_lease_acquire(pool);`)
+// Automatically releases with `lease_gen` fencing & PG RLS session scrubbing on scope exit or async cancel!
+struct PoolLease {
+    pool: DbPool = DbPool { .. },
+    conn: PooledConn = PooledConn { .. },
+    active: bool = false,
+}
+
+fn pool_lease_acquire(pool: const DbPool&) -> PoolLease {
+    var l = PoolLease { pool: pool, .. };
+    let e = db_pool_acquire(pool, l.conn);
+    l.active = !kboot_ddd::is_err(e);
+    return l;
+}
+
+fn dispose(l: PoolLease&) {
+    if l.active {
+        l.active = false;
+        let _ = db_pool_release(l.pool, l.conn);
+    }
+}
+
+// Single-value disposable Transaction Guard (`using var tx = tx_guard_begin(db);`)
+// Automatically rolls back on scope exit, early return, or async cancellation unless `tx_guard_commit` succeeded!
+struct TxGuard {
+    db: Db = Db { .. },
+    active: bool = false,
+    committed: bool = false,
+}
+
+fn tx_guard_begin(db: Db) -> TxGuard {
+    let e = db_begin(db);
+    return TxGuard { db: db, active: !kboot_ddd::is_err(e), committed: false };
+}
+
+fn tx_guard_commit(g: TxGuard&) -> kboot_ddd::DomainError {
+    if !g.active || g.committed {
+        return kboot_ddd::err_concurrency("tx_guard not active or already committed");
+    }
+    let e = db_commit(g.db);
+    if !kboot_ddd::is_err(e) {
+        g.committed = true;
+        g.active = false;
+    }
+    return e;
+}
+
+fn dispose(g: TxGuard&) {
+    if g.active && !g.committed {
+        g.active = false;
+        let _ = db_rollback(g.db);
+    }
+}
+
+// Single-value disposable SQLite/PG Statement Guard (`using var st = stmt_guard(stmt);`)
+struct StmtGuard {
+    stmt: u64 = 0,
+}
+
+fn stmt_guard(stmt: u64) -> StmtGuard {
+    return StmtGuard { stmt: stmt };
+}
+
+fn dispose(s: StmtGuard&) {
+    if s.stmt != 0 {
+        sqlite_finalize(s.stmt);
+        s.stmt = 0;
+    }
+}
+
+// Single-value disposable Distributed Migration Lock Guard (`using var lk = migration_lock_guard_acquire(...);`)
+struct MigrationLockGuard {
+    db: Db = Db { .. },
+    holder_id: u8[..63] = "",
+    lease_epoch: i64 = 0,
+    active: bool = false,
+}
+
+fn migration_lock_guard_acquire(db: Db, holder_id: const u8[:], now_ms: i64, ttl_ms: i64) -> MigrationLockGuard {
+    var ep: i64 = 0;
+    let won, err = migration_lock_acquire(db, holder_id, now_ms, ttl_ms, ep);
+    return MigrationLockGuard {
+        db: db,
+        holder_id: kboot_ddd::clip(holder_id, 63),
+        lease_epoch: ep,
+        active: won && !kboot_ddd::is_err(err),
+    };
+}
+
+fn dispose(g: MigrationLockGuard&) {
+    if g.active && g.lease_epoch > 0 {
+        g.active = false;
+        let _ = migration_lock_release(g.db, g.holder_id[..], g.lease_epoch);
+    }
+}
+
+// Single-value disposable tenant-scoped transaction helper using LIFO `using` (inner TxGuard disposes before outer PoolLease!)
+fn db_pool_with_tenant_using<Body>(pool: const DbPool&, scope: const kboot_ddd::ProjectScope&) -> kboot_ddd::DomainError {
+    let ve = kboot_ddd::project_scope_validate(scope);
+    if kboot_ddd::is_err(ve) { return ve; }
+    using var lease = pool_lease_acquire(pool);
+    if !lease.active { return kboot_ddd::err_infra("pool_acquire", "failed acquiring pooled connection"); }
+    using var tx = tx_guard_begin(lease.conn.db);
+    if !tx.active { return kboot_ddd::err_infra("tx_begin", "failed starting transaction"); }
+    let tb = db_pool_bind_tenant(lease.conn, scope);
+    if kboot_ddd::is_err(tb) { return tb; } // `using` rolls back tx AND releases+resets lease automatically!
+    let res = Body(tx.db);
+    if kboot_ddd::is_err(res) { return res; }
+    return tx_guard_commit(tx);
+}

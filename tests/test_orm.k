@@ -773,5 +773,83 @@ fn main() {
     assert(kboot_orm::quota_balance(txdb, "orgA:proj1", qlim, qused, qres, qav));
     assert(qlim == 10 && qused == 4 && qres == 0 && qav == 6);
 
+    // Idiomatic K `using` / `dispose()` Guards: TxGuard (auto-rollback + commit), StmtGuard, MigrationLockGuard, PoolLease, DbPool, Db
+    {
+        var raw_db, e_raw = kboot_orm::db_open_sqlite(":memory:");
+        assert(e_raw.is_ok());
+        using var udb = raw_db;
+        assert(kboot_orm::db_exec(udb, "CREATE TABLE u_items (id TEXT PRIMARY KEY, val INTEGER)").is_ok());
+        // Uncommitted `using var tx` automatically rolls back on scope exit!
+        {
+            using var tx_rb = kboot_orm::tx_guard_begin(udb);
+            assert(tx_rb.active);
+            assert(kboot_orm::db_exec(tx_rb.db, "INSERT INTO u_items VALUES ('a', 1)").is_ok());
+        }
+        // Committed `using var tx` persists cleanly!
+        {
+            using var tx_ok = kboot_orm::tx_guard_begin(udb);
+            assert(tx_ok.active);
+            assert(kboot_orm::db_exec(tx_ok.db, "INSERT INTO u_items VALUES ('b', 2)").is_ok());
+            assert(kboot_orm::tx_guard_commit(tx_ok).is_ok());
+        }
+        // `using var st = stmt_guard(...)` auto-finalizes SQLite statement!
+        {
+            let raw_st, e_st = kboot_orm::db_prepare(udb, "SELECT COUNT(*), COALESCE(SUM(val), 0) FROM u_items");
+            assert(e_st.is_ok());
+            using var st = kboot_orm::stmt_guard(raw_st);
+            assert(kboot_orm::sqlite_step(st.stmt) == kboot_orm::SQLITE_ROW);
+            assert(kboot_orm::sqlite_col_int(st.stmt, 0) == 1);
+            assert(kboot_orm::sqlite_col_int(st.stmt, 1) == 2);
+        }
+        // `using var lk = migration_lock_guard_acquire(...)` holds lease in scope and releases on exit!
+        assert(kboot_orm::init_upgrade_tables(udb).is_ok());
+        {
+            using var lk = kboot_orm::migration_lock_guard_acquire(udb, "node-a", 1000, 60000);
+            assert(lk.active && lk.lease_epoch == 1);
+            var ep_block: i64 = 0;
+            let won_b, eb = kboot_orm::migration_lock_acquire(udb, "node-b", 1500, 60000, ep_block);
+            assert(eb.is_ok() && !won_b);
+        }
+        // After `lk` disposed, node-b immediately acquires epoch 2!
+        {
+            using var lk2 = kboot_orm::migration_lock_guard_acquire(udb, "node-b", 2000, 60000);
+            assert(lk2.active && lk2.lease_epoch == 2);
+        }
+        // `using var pool` + `using var lease` + `db_pool_with_tenant_using` (commit + rollback)
+        var raw_pool, ep_open = kboot_orm::db_pool_open(kboot_orm::DbPoolConfig {
+            url: ":memory:",
+            max_conns: 2,
+            ..
+        });
+        assert(ep_open.is_ok());
+        using var upool = raw_pool;
+        {
+            using var lease = kboot_orm::pool_lease_acquire(upool);
+            assert(lease.active);
+            var st_in = kboot_orm::DbPoolStats { .. };
+            kboot_orm::db_pool_stats(upool, st_in);
+            assert(st_in.active_conns == 1);
+            assert(kboot_orm::db_exec(lease.conn.db, "CREATE TABLE IF NOT EXISTS tp (id TEXT PRIMARY KEY)").is_ok());
+        }
+        var st_after = kboot_orm::DbPoolStats { .. };
+        kboot_orm::db_pool_stats(upool, st_after);
+        assert(st_after.active_conns == 0);
+
+        let tscope = kboot_ddd::ProjectScope { org_id: "orgU", project_id: "projU", actor_id: "u1", .. };
+        let e_ok = kboot_orm::db_pool_with_tenant_using(upool, tscope) { cdb =>
+            let _ = kboot_orm::db_exec(cdb, "CREATE TABLE IF NOT EXISTS tp2 (id TEXT PRIMARY KEY)");
+            kboot_orm::db_exec(cdb, "INSERT INTO tp2 VALUES ('x')")
+        };
+        assert(e_ok.is_ok());
+        let e_rb = kboot_orm::db_pool_with_tenant_using(upool, tscope) { cdb =>
+            let _ = kboot_orm::db_exec(cdb, "CREATE TABLE IF NOT EXISTS tp2 (id TEXT PRIMARY KEY)");
+            let _ = kboot_orm::db_exec(cdb, "INSERT INTO tp2 VALUES ('y')");
+            kboot_ddd::err_validation("abort", "force rollback")
+        };
+        assert(e_rb.is_err());
+        kboot_orm::db_pool_stats(upool, st_after);
+        assert(st_after.active_conns == 0);
+    }
+
     print("kboot_orm tests passed");
 }
