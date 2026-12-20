@@ -5990,3 +5990,216 @@ fn db_pool_with_tenant_using<Body>(pool: const DbPool&, scope: const kboot_ddd::
     if kboot_ddd::is_err(res) { return res; }
     return tx_guard_commit(tx);
 }
+
+// Single-value `using` openers so callers can write `using var db = kboot_orm::db_open_using(path);` directly!
+fn db_open_using(path_or_url: const u8[:]) -> Db {
+    let db, err = db_open_url(path_or_url);
+    if kboot_ddd::is_err(err) { return Db { .. }; }
+    return db;
+}
+
+fn db_pool_open_using(cfg: const DbPoolConfig&) -> DbPool {
+    let pool, err = db_pool_open(cfg);
+    if kboot_ddd::is_err(err) { return DbPool { .. }; }
+    return pool;
+}
+
+fn db_stmt_using(db: const Db&, sql: const u8[:]) -> StmtGuard {
+    let st, err = db_prepare(db, sql);
+    if kboot_ddd::is_err(err) { return StmtGuard { stmt: 0 }; }
+    return StmtGuard { stmt: st };
+}
+
+// ---------------------------------------------------------------------------
+// Native Async-First PostgreSQL v3 Wire Client (`using var pg = await pg_connect_async(...)`)
+// Zero blocking OS I/O; full SCRAM-SHA-256 mutual auth + non-blocking cancellable queries.
+// ---------------------------------------------------------------------------
+
+struct PgAsyncConn {
+    sock: i64 = -1,
+}
+
+fn pg_async_valid(c: const PgAsyncConn&) -> bool {
+    return c.sock > 0;
+}
+
+fn dispose(c: PgAsyncConn&) {
+    if c.sock > 0 {
+        let term: u8[5] = ['X', 0, 0, 0, 4];
+        let _ = net::write_all(c.sock, term[..]);
+        net::close(c.sock);
+        c.sock = -1;
+    }
+}
+
+async fn pg_connect_ex_async(host: const u8[:], port: i32, user: const u8[:], password: const u8[:],
+                             database: const u8[:], timeout_ms: i32, allow_cleartext: bool) -> PgAsyncConn {
+    let eff_to = if timeout_ms > 0 { timeout_ms } else { 5000 };
+    let fd = await net::connect_tcp_async(host, port, eff_to);
+    if fd <= 0 { return PgAsyncConn { sock: -1 }; }
+    var sock_owned = true;
+    defer { if sock_owned { net::close(fd); } };
+
+    var msg: u8[>..] = [];
+    if !pg_build_startup(user, database, msg) { return PgAsyncConn { sock: -1 }; }
+    if (await net::write_async(fd, msg[..], eff_to)) != msg.len { return PgAsyncConn { sock: -1 }; }
+
+    var buf: u8[>..] = [];
+    var sent_pw = false;
+    var saw_auth_ok = false;
+    var scram_stage: i32 = 0;
+    var c_nonce: u8[>..] = [];
+    var client_first_bare: u8[>..] = [];
+    var expected_srv_sig: u8[>..] = [];
+    var total_bytes: i64 = 0;
+    var total_frames: i64 = 0;
+    let deadline_ns = clock_ns() + (eff_to as i64) * 1000000;
+
+    loop {
+        if clock_ns() > deadline_ns || total_bytes > 1048576 || buf.len > 1048576 { return PgAsyncConn { sock: -1 }; }
+        let n = await net::read_async(fd, buf, 4096, eff_to);
+        if n <= 0 { return PgAsyncConn { sock: -1 }; }
+        total_bytes += n;
+
+        var pos: i64 = 0;
+        var saw_unsupported_auth = false;
+        var need_cleartext = false;
+        var need_scram_init = false;
+        var server_first: u8[>..] = [];
+        var saw_error = false;
+        var saw_ready = false;
+        while pos + 5 <= buf.len {
+            let tag = buf[pos];
+            let flen = pg_read_be32(buf, pos + 1);
+            if flen < 4 || flen > 1048576 { return PgAsyncConn { sock: -1 }; }
+            if flen > buf.len - pos - 1 { break; }
+            total_frames += 1;
+            if total_frames > 1024 { return PgAsyncConn { sock: -1 }; }
+            if tag == 'E' { saw_error = true; }
+            if tag == 'Z' { saw_ready = true; }
+            if tag == 'R' {
+                if flen < 8 { return PgAsyncConn { sock: -1 }; }
+                let auth_code = pg_read_be32(buf, pos + 5);
+                let payload = buf[pos + 9..pos + 1 + flen];
+                if auth_code == 0 {
+                    if scram_stage == 1 || scram_stage == 2 || need_cleartext || need_scram_init || (!allow_cleartext && scram_stage != 3) {
+                        saw_unsupported_auth = true;
+                    } else {
+                        saw_auth_ok = true;
+                    }
+                } else if auth_code == 3 {
+                    if allow_cleartext && scram_stage == 0 && !sent_pw && !need_scram_init {
+                        need_cleartext = true;
+                    } else {
+                        saw_unsupported_auth = true;
+                    }
+                } else if auth_code == 10 {
+                    if scram_stage == 0 && !sent_pw && !need_cleartext && pg_has_sasl_mech(payload, "SCRAM-SHA-256") {
+                        need_scram_init = true;
+                    } else {
+                        saw_unsupported_auth = true;
+                    }
+                } else if auth_code == 11 {
+                    if scram_stage == 1 && payload.len > 0 && server_first.len == 0 {
+                        server_first.append(payload);
+                    } else {
+                        saw_unsupported_auth = true;
+                    }
+                } else if auth_code == 12 {
+                    if scram_stage == 2 && payload.len > 0 {
+                        var srv_v: u8[>..] = [];
+                        if pg_scram_attr(payload, 'v', srv_v) && pg_ct_eq(srv_v[..], expected_srv_sig[..]) {
+                            scram_stage = 3;
+                        } else {
+                            saw_unsupported_auth = true;
+                        }
+                    } else {
+                        saw_unsupported_auth = true;
+                    }
+                } else {
+                    saw_unsupported_auth = true;
+                }
+            }
+            pos += 1 + flen;
+        }
+        if pos > 0 {
+            let rem = buf.len - pos;
+            for i in rem { buf[i] = buf[pos + i]; }
+            buf.resize(rem);
+        }
+        if saw_unsupported_auth || saw_error { return PgAsyncConn { sock: -1 }; }
+        if need_cleartext {
+            if pg_has_nul(password) { return PgAsyncConn { sock: -1 }; }
+            var pw: u8[>..] = [];
+            pg_build_password(password, pw);
+            if (await net::write_async(fd, pw[..], eff_to)) != pw.len { return PgAsyncConn { sock: -1 }; }
+            sent_pw = true;
+            continue;
+        }
+        if need_scram_init {
+            var rnd: u8[18] = [0; 18];
+            if !random_bytes(rnd[..]) { return PgAsyncConn { sock: -1 }; }
+            c_nonce.clear();
+            base64::encode(c_nonce, rnd[..]);
+            client_first_bare.clear();
+            format(client_first_bare, "n=,r=", c_nonce[..]);
+            var cf_msg: u8[>..] = [];
+            format(cf_msg, "n,,", client_first_bare[..]);
+            var wire: u8[>..] = [];
+            pg_build_sasl_initial("SCRAM-SHA-256", cf_msg[..], wire);
+            if (await net::write_async(fd, wire[..], eff_to)) != wire.len { return PgAsyncConn { sock: -1 }; }
+            scram_stage = 1;
+            continue;
+        }
+        if server_first.len > 0 && scram_stage == 1 {
+            var cf_final: u8[>..] = [];
+            if !pg_scram_compute_final(password, c_nonce[..], client_first_bare[..], server_first[..],
+                                       cf_final, expected_srv_sig) {
+                return PgAsyncConn { sock: -1 };
+            }
+            var wire: u8[>..] = [];
+            pg_build_sasl_response(cf_final[..], wire);
+            if (await net::write_async(fd, wire[..], eff_to)) != wire.len { return PgAsyncConn { sock: -1 }; }
+            scram_stage = 2;
+            continue;
+        }
+        if saw_ready {
+            if !saw_auth_ok || scram_stage == 1 || scram_stage == 2 || (!allow_cleartext && scram_stage != 3) {
+                return PgAsyncConn { sock: -1 };
+            }
+            sock_owned = false;
+            return PgAsyncConn { sock: fd };
+        }
+    }
+    return PgAsyncConn { sock: -1 };
+}
+
+async fn pg_connect_async(host: const u8[:], port: i32, user: const u8[:], password: const u8[:],
+                          database: const u8[:], timeout_ms: i32 = 5000) -> PgAsyncConn {
+    return await pg_connect_ex_async(host, port, user, password, database, timeout_ms, true);
+}
+
+async fn pg_connect_scram_only_async(host: const u8[:], port: i32, user: const u8[:], password: const u8[:],
+                                     database: const u8[:], timeout_ms: i32 = 5000) -> PgAsyncConn {
+    return await pg_connect_ex_async(host, port, user, password, database, timeout_ms, false);
+}
+
+async fn pg_exec_simple_async(c: PgAsyncConn&, sql: const u8[:], rows_json_out: u8[>..]&, timeout_ms: i32 = 5000) -> i64 {
+    if c.sock <= 0 || pg_has_nul(sql) { return -1; }
+    var msg: u8[>..] = [];
+    pg_build_query(sql, msg);
+    if (await net::write_async(c.sock, msg[..], timeout_ms)) != msg.len { return -1; }
+    rows_json_out.clear();
+    var buf: u8[>..] = [];
+    var scan_pos: i64 = 0;
+    var saw_err = false;
+    loop {
+        if buf.len > 16777216 { return -1; }
+        let n = await net::read_async(c.sock, buf, 16384, timeout_ms);
+        if n <= 0 { return -1; }
+        let st = pg_check_ready_inc(buf[..], scan_pos, saw_err);
+        if st < 0 { return -1; }
+        if st == 1 { break; }
+    }
+    return pg_parse_rows_json(buf[..], rows_json_out);
+}
