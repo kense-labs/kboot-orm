@@ -1,5 +1,5 @@
 KLOCK	1
-project	kboot_orm	.	0.5.0	f1b3511fcd26d5c20d737b9114e0577cfbd1cdac2d7851c795e6cb5adc910360
-path	kboot_ddd	../kboot-ddd	0.5.0		41ef912613abd9d3c892e352e48cf0e0fab65398c3fb1cdb5106e6e99270c72a	
-edge	0	1	run	
-checksum	0804fb420b7f8edee0a7ca899b811b22c512a1bd5dbfb2b4959854de3446727b
+project	kboot_orm	.	0.5.0	a1bbb0a9f5ce953422dabca7ad17256e731655cfadf99d46033a7ea0ed057c73
+git	kboot_ddd	https://github.com/kense-labs/kboot-ddd	0.5.0	b1b50ef92a05d0c3702945b229e84e00229702ce	41ef912613abd9d3c892e352e48cf0e0fab65398c3fb1cdb5106e6e99270c72a	main
+edge	0	1	run	main
+checksum	3d74514b4c72d1c02e29fbcfd97f2478f250a18913152cbd69d502daa3565d65
