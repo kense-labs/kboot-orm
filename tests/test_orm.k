@@ -696,5 +696,82 @@ fn main() {
     let _, edrift = kboot_orm::run_migration_sha256(txdb, "001", "create_widgets", "CREATE TABLE widgets (id TEXT);", false);
     assert(edrift.is_err());
 
+    // P1: Distributed Migration Lease Lock + Expand/Verify/Contract Upgrade & Rollback + Receipt Journal Seal + Audit Seal
+    assert(kboot_orm::init_upgrade_tables(txdb).is_ok());
+    var le1: i64 = 0; var le2: i64 = 0;
+    let acq1, eacq1 = kboot_orm::migration_lock_acquire(txdb, "node-a", 1000, 5000, le1);
+    assert(eacq1.is_ok() && acq1 && le1 == 1);
+    let acq_b, _ = kboot_orm::migration_lock_acquire(txdb, "node-b", 2000, 5000, le2);
+    assert(!acq_b); // Contending node blocked while lease valid!
+    let ren_ok, _ = kboot_orm::migration_lock_renew(txdb, "node-a", le1, 3000, 5000);
+    assert(ren_ok);
+    let rel_stale, _ = kboot_orm::migration_lock_release(txdb, "node-b", le1);
+    assert(!rel_stale);
+    let rel_ok, _ = kboot_orm::migration_lock_release(txdb, "node-a", le1);
+    assert(rel_ok);
+    let acq_b2, _ = kboot_orm::migration_lock_acquire(txdb, "node-b", 3500, 5000, le2);
+    assert(acq_b2 && le2 == 2);
+
+    assert(kboot_orm::upgrade_begin_expand(txdb, "khub", 1, 2, 1000).is_ok());
+    assert(kboot_orm::upgrade_check_reader_compat(txdb, "khub", 1) && kboot_orm::upgrade_check_reader_compat(txdb, "khub", 2));
+    // Contract before verified MUST be rejected!
+    let c_early, _ = kboot_orm::upgrade_contract(txdb, "khub", 1100);
+    assert(!c_early);
+    let vr_ok, _ = kboot_orm::upgrade_verify_ready(txdb, "khub", 1200);
+    assert(vr_ok);
+    let rb_ok, _ = kboot_orm::upgrade_rollback_safe(txdb, "khub", 1300);
+    assert(rb_ok && kboot_orm::upgrade_check_reader_compat(txdb, "khub", 1) && !kboot_orm::upgrade_check_reader_compat(txdb, "khub", 2));
+    // Re-expand -> verify -> contract to v2
+    assert(kboot_orm::upgrade_begin_expand(txdb, "khub", 1, 2, 1400).is_ok());
+    let vr2, _ = kboot_orm::upgrade_verify_ready(txdb, "khub", 1500); assert(vr2);
+    let ct2, _ = kboot_orm::upgrade_contract(txdb, "khub", 1600); assert(ct2);
+    assert(!kboot_orm::upgrade_check_reader_compat(txdb, "khub", 1) && kboot_orm::upgrade_check_reader_compat(txdb, "khub", 2));
+
+    assert(kboot_orm::init_journal_tables(txdb).is_ok());
+    var ch1: u8[>..] = []; var ch2: u8[>..] = [];
+    let sq1, esq1 = kboot_orm::journal_append_receipt(txdb, "kbill", "r_1", "{\"amt\":10}", ch1);
+    assert(esq1.is_ok() && sq1 == 1);
+    let sq1d, esq1d = kboot_orm::journal_append_receipt(txdb, "kbill", "r_1", "{\"amt\":10}", ch2);
+    assert(esq1d.is_ok() && sq1d == 1 && ch1[..] == ch2[..]); // idempotent!
+    let _, esq_bad = kboot_orm::journal_append_receipt(txdb, "kbill", "r_1", "{\"amt\":999}", ch2);
+    assert(esq_bad.is_err()); // payload tamper rejected!
+    let sq2, esq2 = kboot_orm::journal_append_receipt(txdb, "kbill", "r_2", "{\"amt\":20}", ch2);
+    assert(esq2.is_ok() && sq2 == 2);
+    var scnt: i64 = 0; var sroot: u8[>..] = [];
+    assert(kboot_orm::journal_seal_checkpoint(txdb, "kbill", "ckpt-1", scnt, sroot).is_ok());
+    assert(scnt == 2 && sroot.len == 64);
+    var vcnt: i64 = 0; var vroot: u8[>..] = [];
+    assert(kboot_orm::journal_verify_manifest(txdb, "kbill", 2, sroot[..], vcnt, vroot));
+    assert(!kboot_orm::journal_verify_manifest(txdb, "kbill", 2, "0000", vcnt, vroot));
+
+    // Sealed Audit Export & zero-secret enforcement
+    assert(kboot_orm::init_governance_tables(txdb).is_ok());
+    let asc = kboot_ddd::project_scope_new("orgS", "projS", "alice", 1, "req_s1");
+    var ah: u8[>..] = [];
+    assert(kboot_orm::audit_append_chained(txdb, asc, "cred.rotate", "svc", "kbill", "{\"ver\":2}", ah).is_ok());
+    var aexp: u8[>..] = []; var amsha: u8[>..] = [];
+    let acnt, eaexp = kboot_orm::audit_export_sealed_json(txdb, "orgS", "projS", 0, 9999999999999, aexp, amsha);
+    assert(eaexp.is_ok() && acnt == 1 && amsha.len == 64 && find(aexp[..], "cred.rotate") >= 0);
+
+    // P3: Two-Phase Quota Ledger (`reserve -> settle / release / reclaim_expired`)
+    assert(kboot_orm::init_quota_tables(txdb).is_ok());
+    assert(kboot_orm::quota_set_limit(txdb, "orgA:proj1", "2026-12", 10, 1000).is_ok());
+    let qr1, eqr1 = kboot_orm::quota_reserve(txdb, "orgA:proj1", "res_1", 6, 1000, 5000);
+    assert(eqr1.is_ok() && qr1 == kboot_orm::QUOTA_OK);
+    let qr1d, eqr1d = kboot_orm::quota_reserve(txdb, "orgA:proj1", "res_1", 6, 1000, 5000);
+    assert(eqr1d.is_ok() && qr1d == kboot_orm::QUOTA_REPLAYED);
+    let qr_over, eqr_over = kboot_orm::quota_reserve(txdb, "orgA:proj1", "res_2", 5, 1000, 5000);
+    assert(eqr_over.is_err() && qr_over == kboot_orm::QUOTA_INSUFFICIENT); // 6+5 > 10 blocked!
+    // Settle res_1 for only 4 units -> 2 units refunded automatically!
+    let qs1, eqs1 = kboot_orm::quota_settle(txdb, "res_1", 4, 1500);
+    assert(eqs1.is_ok() && qs1 == kboot_orm::QUOTA_OK);
+    let qr2, eqr2 = kboot_orm::quota_reserve(txdb, "orgA:proj1", "res_2", 5, 1600, 1000);
+    assert(eqr2.is_ok() && qr2 == kboot_orm::QUOTA_OK);
+    // Worker crashes before settling res_2 -> TTL expires at 2600 -> reclaim returns 5 units!
+    assert(kboot_orm::quota_reclaim_expired(txdb, 3000) == 1);
+    var qlim: i64 = 0; var qused: i64 = 0; var qres: i64 = 0; var qav: i64 = 0;
+    assert(kboot_orm::quota_balance(txdb, "orgA:proj1", qlim, qused, qres, qav));
+    assert(qlim == 10 && qused == 4 && qres == 0 && qav == 6);
+
     print("kboot_orm tests passed");
 }

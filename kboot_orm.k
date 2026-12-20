@@ -5167,3 +5167,695 @@ fn run_migration_dir(db: const Db&, dir_path: const u8[:], dry_run: bool,
     }
     return true, kboot_ddd::ok_err();
 }
+
+// ---------------------------------------------------------------------------
+// P1: Distributed Migration Lease Lock, Cross-Service Expand/Verify/Contract
+// Upgrade & Safe Rollback, Receipt Journal & Snapshot Seal, Audit Retention Seal,
+// and P3 Two-Phase Quota Reservation Ledger (SQLite3 + PostgreSQL 16 Compatible)
+// (Formally verified by UpgradeRollback.tla & QuotaReservation.tla)
+// ---------------------------------------------------------------------------
+
+fn init_upgrade_tables(db: const Db&) -> kboot_ddd::DomainError {
+    let e1 = db_exec(db, """
+        CREATE TABLE IF NOT EXISTS _kboot_migration_lock (
+            lock_id BIGINT PRIMARY KEY,
+            holder_id TEXT NOT NULL DEFAULT '',
+            lease_epoch BIGINT NOT NULL DEFAULT 0,
+            expires_at_ms BIGINT NOT NULL DEFAULT 0
+        );
+        """);
+    if kboot_ddd::is_err(e1) { return e1; }
+    let e2 = db_exec(db, """
+        INSERT INTO _kboot_migration_lock (lock_id, holder_id, lease_epoch, expires_at_ms)
+        VALUES (1, '', 0, 0) ON CONFLICT(lock_id) DO NOTHING;
+        """);
+    if kboot_ddd::is_err(e2) { return e2; }
+    return db_exec(db, """
+        CREATE TABLE IF NOT EXISTS _kboot_schema_upgrades (
+            app_name TEXT PRIMARY KEY,
+            active_version BIGINT NOT NULL,
+            target_version BIGINT NOT NULL,
+            min_reader_version BIGINT NOT NULL,
+            phase TEXT NOT NULL DEFAULT 'idle',
+            epoch BIGINT NOT NULL DEFAULT 1,
+            updated_at_ms BIGINT NOT NULL DEFAULT 0
+        );
+        """);
+}
+
+// Acquire the single-writer distributed migration lease lock. Returns monotonic `lease_epoch_out > 0` on win.
+fn migration_lock_acquire(db: const Db&, holder_id: const u8[:], now_ms: i64, ttl_ms: i64,
+                          lease_epoch_out: i64&) -> bool, kboot_ddd::DomainError {
+    lease_epoch_out = 0;
+    if holder_id.len == 0 || ttl_ms <= 0 {
+        return false, kboot_ddd::err_validation("migration_lock", "holder_id and positive ttl_ms required");
+    }
+    let eb = db_begin(db);
+    if kboot_ddd::is_err(eb) { return false, eb; }
+    let up, eu = db_prepare(db, """
+        UPDATE _kboot_migration_lock
+        SET holder_id = ?, lease_epoch = lease_epoch + 1, expires_at_ms = ?
+        WHERE lock_id = 1 AND (holder_id = '' OR expires_at_ms <= ? OR holder_id = ?)
+        """);
+    if kboot_ddd::is_err(eu) { let _ = db_rollback(db); return false, eu; }
+    let _ = sqlite_bind_text(up, 1, holder_id);
+    let _ = sqlite_bind_int(up, 2, now_ms + ttl_ms);
+    let _ = sqlite_bind_int(up, 3, now_ms);
+    let _ = sqlite_bind_text(up, 4, holder_id);
+    let urc = sqlite_step(up);
+    sqlite_finalize(up);
+    if urc != SQLITE_DONE || sqlite_changes(db.handle) <= 0 {
+        let _ = db_rollback(db);
+        return false, kboot_ddd::ok_err();
+    }
+    let sel, es = db_prepare(db, "SELECT lease_epoch FROM _kboot_migration_lock WHERE lock_id = 1 LIMIT 1");
+    if kboot_ddd::is_err(es) { let _ = db_rollback(db); return false, es; }
+    if sqlite_step(sel) == SQLITE_ROW {
+        lease_epoch_out = sqlite_col_int(sel, 0);
+    }
+    sqlite_finalize(sel);
+    let ec = db_commit(db);
+    if kboot_ddd::is_err(ec) { lease_epoch_out = 0; return false, ec; }
+    return lease_epoch_out > 0, kboot_ddd::ok_err();
+}
+
+fn migration_lock_renew(db: const Db&, holder_id: const u8[:], lease_epoch: i64,
+                        now_ms: i64, ttl_ms: i64) -> bool, kboot_ddd::DomainError {
+    if holder_id.len == 0 || lease_epoch <= 0 || ttl_ms <= 0 { return false, kboot_ddd::ok_err(); }
+    let eb = db_begin(db);
+    if kboot_ddd::is_err(eb) { return false, eb; }
+    let up, eu = db_prepare(db, """
+        UPDATE _kboot_migration_lock
+        SET expires_at_ms = ?
+        WHERE lock_id = 1 AND holder_id = ? AND lease_epoch = ? AND expires_at_ms > ?
+        """);
+    if kboot_ddd::is_err(eu) { let _ = db_rollback(db); return false, eu; }
+    let _ = sqlite_bind_int(up, 1, now_ms + ttl_ms);
+    let _ = sqlite_bind_text(up, 2, holder_id);
+    let _ = sqlite_bind_int(up, 3, lease_epoch);
+    let _ = sqlite_bind_int(up, 4, now_ms);
+    let urc = sqlite_step(up);
+    sqlite_finalize(up);
+    let won = urc == SQLITE_DONE && sqlite_changes(db.handle) > 0;
+    let ec = db_commit(db);
+    if kboot_ddd::is_err(ec) { return false, ec; }
+    return won, kboot_ddd::ok_err();
+}
+
+fn migration_lock_release(db: const Db&, holder_id: const u8[:], lease_epoch: i64) -> bool, kboot_ddd::DomainError {
+    if holder_id.len == 0 || lease_epoch <= 0 { return false, kboot_ddd::ok_err(); }
+    let eb = db_begin(db);
+    if kboot_ddd::is_err(eb) { return false, eb; }
+    let up, eu = db_prepare(db, """
+        UPDATE _kboot_migration_lock
+        SET holder_id = '', expires_at_ms = 0
+        WHERE lock_id = 1 AND holder_id = ? AND lease_epoch = ?
+        """);
+    if kboot_ddd::is_err(eu) { let _ = db_rollback(db); return false, eu; }
+    let _ = sqlite_bind_text(up, 1, holder_id);
+    let _ = sqlite_bind_int(up, 2, lease_epoch);
+    let urc = sqlite_step(up);
+    sqlite_finalize(up);
+    let ok = urc == SQLITE_DONE && sqlite_changes(db.handle) > 0;
+    let ec = db_commit(db);
+    if kboot_ddd::is_err(ec) { return false, ec; }
+    return ok, kboot_ddd::ok_err();
+}
+
+// Begin an Expand/Verify/Contract rolling upgrade keeping `min_reader_version <= active_version` compatible.
+fn upgrade_begin_expand(db: const Db&, app_name: const u8[:], active_ver: i64,
+                        target_ver: i64, now_ms: i64) -> kboot_ddd::DomainError {
+    if app_name.len == 0 || active_ver < 1 || target_ver <= active_ver {
+        return kboot_ddd::err_validation("upgrade", "valid app_name and target_ver > active_ver required");
+    }
+    let eb = db_begin(db);
+    if kboot_ddd::is_err(eb) { return eb; }
+    let sel, es = db_prepare(db, "SELECT active_version, phase FROM _kboot_schema_upgrades WHERE app_name = ? LIMIT 1");
+    if kboot_ddd::is_err(es) { let _ = db_rollback(db); return es; }
+    let _ = sqlite_bind_text(sel, 1, app_name);
+    if sqlite_step(sel) == SQLITE_ROW {
+        let cur_act = sqlite_col_int(sel, 0);
+        var ph: u8[>..] = []; stmt_text(sel, 1, ph);
+        sqlite_finalize(sel);
+        if (ph[..] != "idle" && ph[..] != "rolled_back") || cur_act != active_ver {
+            let _ = db_rollback(db);
+            return kboot_ddd::err_concurrency("upgrade already in progress or active_version mismatch");
+        }
+        let up, eu = db_prepare(db, """
+            UPDATE _kboot_schema_upgrades
+            SET target_version = ?, min_reader_version = ?, phase = 'expanding', epoch = epoch + 1, updated_at_ms = ?
+            WHERE app_name = ?
+            """);
+        if kboot_ddd::is_err(eu) { let _ = db_rollback(db); return eu; }
+        let _ = sqlite_bind_int(up, 1, target_ver);
+        let _ = sqlite_bind_int(up, 2, active_ver);
+        let _ = sqlite_bind_int(up, 3, now_ms);
+        let _ = sqlite_bind_text(up, 4, app_name);
+        let _ = sqlite_step(up);
+        sqlite_finalize(up);
+        return db_commit(db);
+    }
+    sqlite_finalize(sel);
+    let ins, ei = db_prepare(db, """
+        INSERT INTO _kboot_schema_upgrades (app_name, active_version, target_version, min_reader_version, phase, epoch, updated_at_ms)
+        VALUES (?, ?, ?, ?, 'expanding', 1, ?)
+        """);
+    if kboot_ddd::is_err(ei) { let _ = db_rollback(db); return ei; }
+    let _ = sqlite_bind_text(ins, 1, app_name);
+    let _ = sqlite_bind_int(ins, 2, active_ver);
+    let _ = sqlite_bind_int(ins, 3, target_ver);
+    let _ = sqlite_bind_int(ins, 4, active_ver);
+    let _ = sqlite_bind_int(ins, 5, now_ms);
+    let _ = sqlite_step(ins);
+    sqlite_finalize(ins);
+    return db_commit(db);
+}
+
+fn upgrade_verify_ready(db: const Db&, app_name: const u8[:], now_ms: i64) -> bool, kboot_ddd::DomainError {
+    let eb = db_begin(db);
+    if kboot_ddd::is_err(eb) { return false, eb; }
+    let up, eu = db_prepare(db, """
+        UPDATE _kboot_schema_upgrades SET phase = 'verified', updated_at_ms = ?
+        WHERE app_name = ? AND phase = 'expanding'
+        """);
+    if kboot_ddd::is_err(eu) { let _ = db_rollback(db); return false, eu; }
+    let _ = sqlite_bind_int(up, 1, now_ms);
+    let _ = sqlite_bind_text(up, 2, app_name);
+    let urc = sqlite_step(up);
+    sqlite_finalize(up);
+    let ok = urc == SQLITE_DONE && sqlite_changes(db.handle) > 0;
+    let ec = db_commit(db);
+    if kboot_ddd::is_err(ec) { return false, ec; }
+    return ok, kboot_ddd::ok_err();
+}
+
+// Contract phase: allowed ONLY from `verified`; promotes active_version & min_reader_version to target_version.
+fn upgrade_contract(db: const Db&, app_name: const u8[:], now_ms: i64) -> bool, kboot_ddd::DomainError {
+    let eb = db_begin(db);
+    if kboot_ddd::is_err(eb) { return false, eb; }
+    let up, eu = db_prepare(db, """
+        UPDATE _kboot_schema_upgrades
+        SET active_version = target_version, min_reader_version = target_version, phase = 'idle', epoch = epoch + 1, updated_at_ms = ?
+        WHERE app_name = ? AND phase = 'verified'
+        """);
+    if kboot_ddd::is_err(eu) { let _ = db_rollback(db); return false, eu; }
+    let _ = sqlite_bind_int(up, 1, now_ms);
+    let _ = sqlite_bind_text(up, 2, app_name);
+    let urc = sqlite_step(up);
+    sqlite_finalize(up);
+    let ok = urc == SQLITE_DONE && sqlite_changes(db.handle) > 0;
+    let ec = db_commit(db);
+    if kboot_ddd::is_err(ec) { return false, ec; }
+    return ok, kboot_ddd::ok_err();
+}
+
+// Safe rollback: reverts `expanding` or `verified` upgrade back to `active_version` without data loss.
+fn upgrade_rollback_safe(db: const Db&, app_name: const u8[:], now_ms: i64) -> bool, kboot_ddd::DomainError {
+    let eb = db_begin(db);
+    if kboot_ddd::is_err(eb) { return false, eb; }
+    let up, eu = db_prepare(db, """
+        UPDATE _kboot_schema_upgrades
+        SET target_version = active_version, min_reader_version = active_version, phase = 'rolled_back', epoch = epoch + 1, updated_at_ms = ?
+        WHERE app_name = ? AND phase IN ('expanding', 'verified')
+        """);
+    if kboot_ddd::is_err(eu) { let _ = db_rollback(db); return false, eu; }
+    let _ = sqlite_bind_int(up, 1, now_ms);
+    let _ = sqlite_bind_text(up, 2, app_name);
+    let urc = sqlite_step(up);
+    sqlite_finalize(up);
+    let ok = urc == SQLITE_DONE && sqlite_changes(db.handle) > 0;
+    let ec = db_commit(db);
+    if kboot_ddd::is_err(ec) { return false, ec; }
+    return ok, kboot_ddd::ok_err();
+}
+
+fn upgrade_check_reader_compat(db: const Db&, app_name: const u8[:], reader_version: i64) -> bool {
+    let sel, es = db_prepare(db, "SELECT min_reader_version, target_version FROM _kboot_schema_upgrades WHERE app_name = ? LIMIT 1");
+    if kboot_ddd::is_err(es) { return false; }
+    defer sqlite_finalize(sel);
+    let _ = sqlite_bind_text(sel, 1, app_name);
+    if sqlite_step(sel) != SQLITE_ROW { return true; }
+    let min_v = sqlite_col_int(sel, 0);
+    let max_v = sqlite_col_int(sel, 1);
+    return reader_version >= min_v && reader_version <= max_v;
+}
+
+// Receipt Journal & Snapshot Seal (REC-06c4 / MTR-03c-06/07 tamper-evident recovery manifest)
+fn init_journal_tables(db: const Db&) -> kboot_ddd::DomainError {
+    let e1 = db_exec(db, """
+        CREATE TABLE IF NOT EXISTS _kboot_receipt_journal (
+            stream TEXT NOT NULL,
+            seq BIGINT NOT NULL,
+            receipt_id TEXT NOT NULL,
+            payload_hash TEXT NOT NULL,
+            chain_hash TEXT NOT NULL,
+            recorded_at_ms BIGINT NOT NULL,
+            PRIMARY KEY (stream, seq),
+            UNIQUE (stream, receipt_id)
+        );
+        """);
+    if kboot_ddd::is_err(e1) { return e1; }
+    return db_exec(db, """
+        CREATE TABLE IF NOT EXISTS _kboot_journal_seals (
+            checkpoint_id TEXT PRIMARY KEY,
+            stream TEXT NOT NULL,
+            receipt_count BIGINT NOT NULL,
+            root_hash TEXT NOT NULL,
+            sealed_at_ms BIGINT NOT NULL
+        );
+        """);
+}
+
+fn journal_append_receipt(db: const Db&, stream: const u8[:], receipt_id: const u8[:],
+                          payload: const u8[:], chain_hash_out: u8[>..]&) -> i64, kboot_ddd::DomainError {
+    chain_hash_out.clear();
+    if stream.len == 0 || receipt_id.len == 0 {
+        return 0, kboot_ddd::err_validation("journal", "stream and receipt_id required");
+    }
+    var phash: u8[>..] = [];
+    orm_sha256_hex(payload, phash);
+
+    let eb = db_begin(db);
+    if kboot_ddd::is_err(eb) { return 0, eb; }
+    // Idempotent check on existing receipt_id
+    let dup, ed = db_prepare(db, "SELECT seq, payload_hash, chain_hash FROM _kboot_receipt_journal WHERE stream = ? AND receipt_id = ? LIMIT 1");
+    if kboot_ddd::is_err(ed) { let _ = db_rollback(db); return 0, ed; }
+    let _ = sqlite_bind_text(dup, 1, stream);
+    let _ = sqlite_bind_text(dup, 2, receipt_id);
+    if sqlite_step(dup) == SQLITE_ROW {
+        let ex_seq = sqlite_col_int(dup, 0);
+        var ex_ph: u8[>..] = []; stmt_text(dup, 1, ex_ph);
+        var ex_ch: u8[>..] = []; stmt_text(dup, 2, ex_ch);
+        sqlite_finalize(dup);
+        let _ = db_rollback(db);
+        if ex_ph[..] != phash[..] {
+            return 0, kboot_ddd::err_concurrency("receipt_id payload_hash conflict");
+        }
+        chain_hash_out.append(ex_ch[..]);
+        return ex_seq, kboot_ddd::ok_err();
+    }
+    sqlite_finalize(dup);
+
+    var prev_seq: i64 = 0;
+    var prev_hash: u8[>..] = [];
+    let psel, eps = db_prepare(db, "SELECT seq, chain_hash FROM _kboot_receipt_journal WHERE stream = ? ORDER BY seq DESC LIMIT 1");
+    if kboot_ddd::is_err(eps) { let _ = db_rollback(db); return 0, eps; }
+    let _ = sqlite_bind_text(psel, 1, stream);
+    if sqlite_step(psel) == SQLITE_ROW {
+        prev_seq = sqlite_col_int(psel, 0);
+        stmt_text(psel, 1, prev_hash);
+    } else {
+        prev_hash.append("0000000000000000000000000000000000000000000000000000000000000000");
+    }
+    sqlite_finalize(psel);
+
+    let next_seq = prev_seq + 1;
+    var preimg: u8[>..] = [];
+    format(preimg, prev_hash[..], "|", stream, "|", next_seq, "|", receipt_id, "|", phash[..]);
+    orm_sha256_hex(preimg[..], chain_hash_out);
+
+    let ins, ei = db_prepare(db, """
+        INSERT INTO _kboot_receipt_journal (stream, seq, receipt_id, payload_hash, chain_hash, recorded_at_ms)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """);
+    if kboot_ddd::is_err(ei) { let _ = db_rollback(db); return 0, ei; }
+    let _ = sqlite_bind_text(ins, 1, stream);
+    let _ = sqlite_bind_int(ins, 2, next_seq);
+    let _ = sqlite_bind_text(ins, 3, receipt_id);
+    let _ = sqlite_bind_text(ins, 4, phash[..]);
+    let _ = sqlite_bind_text(ins, 5, chain_hash_out[..]);
+    let _ = sqlite_bind_int(ins, 6, kboot_ddd::now_ms());
+    let irc = sqlite_step(ins);
+    sqlite_finalize(ins);
+    if irc != SQLITE_DONE { let _ = db_rollback(db); return 0, kboot_ddd::err_infra("journal_insert", "failed inserting journal receipt"); }
+    let ec = db_commit(db);
+    if kboot_ddd::is_err(ec) { return 0, ec; }
+    return next_seq, kboot_ddd::ok_err();
+}
+
+fn journal_verify_manifest(db: const Db&, stream: const u8[:], expected_count: i64,
+                           expected_root_hash: const u8[:], actual_count_out: i64&,
+                           actual_root_out: u8[>..]&) -> bool {
+    actual_count_out = 0; actual_root_out.clear();
+    let sel, es = db_prepare(db, "SELECT seq, receipt_id, payload_hash, chain_hash FROM _kboot_receipt_journal WHERE stream = ? ORDER BY seq ASC");
+    if kboot_ddd::is_err(es) { return false; }
+    defer sqlite_finalize(sel);
+    let _ = sqlite_bind_text(sel, 1, stream);
+    var prev: u8[>..] = [];
+    prev.append("0000000000000000000000000000000000000000000000000000000000000000");
+    var count: i64 = 0;
+    while sqlite_step(sel) == SQLITE_ROW {
+        count += 1;
+        let seq = sqlite_col_int(sel, 0);
+        if seq != count { return false; } // gap or out-of-order detected!
+        var rid: u8[>..] = []; stmt_text(sel, 1, rid);
+        var ph: u8[>..] = []; stmt_text(sel, 2, ph);
+        var ch: u8[>..] = []; stmt_text(sel, 3, ch);
+        var preimg: u8[>..] = [];
+        format(preimg, prev[..], "|", stream, "|", seq, "|", rid[..], "|", ph[..]);
+        var calc: u8[>..] = [];
+        orm_sha256_hex(preimg[..], calc);
+        if calc[..] != ch[..] { return false; } // tamper detected!
+        prev.clear(); prev.append(ch[..]);
+    }
+    actual_count_out = count;
+    actual_root_out.append(prev[..]);
+    if expected_count >= 0 && count != expected_count { return false; }
+    if expected_root_hash.len > 0 && prev[..] != expected_root_hash { return false; }
+    return true;
+}
+
+fn journal_seal_checkpoint(db: const Db&, stream: const u8[:], checkpoint_id: const u8[:],
+                           count_out: i64&, root_hash_out: u8[>..]&) -> kboot_ddd::DomainError {
+    if stream.len == 0 || checkpoint_id.len == 0 {
+        return kboot_ddd::err_validation("journal_seal", "stream and checkpoint_id required");
+    }
+    if !journal_verify_manifest(db, stream, -1, "", count_out, root_hash_out) {
+        return kboot_ddd::err_invariant("journal_corrupt", "refusing to seal corrupted receipt journal");
+    }
+    let ins, ei = db_prepare(db, """
+        INSERT INTO _kboot_journal_seals (checkpoint_id, stream, receipt_count, root_hash, sealed_at_ms)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(checkpoint_id) DO UPDATE SET receipt_count = excluded.receipt_count, root_hash = excluded.root_hash, sealed_at_ms = excluded.sealed_at_ms
+        """);
+    if kboot_ddd::is_err(ei) { return ei; }
+    defer sqlite_finalize(ins);
+    let _ = sqlite_bind_text(ins, 1, checkpoint_id);
+    let _ = sqlite_bind_text(ins, 2, stream);
+    let _ = sqlite_bind_int(ins, 3, count_out);
+    let _ = sqlite_bind_text(ins, 4, root_hash_out[..]);
+    let _ = sqlite_bind_int(ins, 5, kboot_ddd::now_ms());
+    if sqlite_step(ins) != SQLITE_DONE { return kboot_ddd::err_infra("seal_write", "failed writing journal seal"); }
+    return kboot_ddd::ok_err();
+}
+
+// Cross-service tamper-evident Audit Retention Export (refuses to export if raw credential markers leaked).
+fn audit_export_sealed_json(db: const Db&, org_id: const u8[:], project_id: const u8[:],
+                            from_ms: i64, to_ms: i64, out: u8[>..]&, manifest_sha_out: u8[>..]&) -> i64, kboot_ddd::DomainError {
+    out.clear(); manifest_sha_out.clear();
+    let chain_ok, _ = audit_verify_chain(db, org_id, project_id);
+    if !chain_ok {
+        return 0, kboot_ddd::err_invariant("audit_chain_corrupt", "refusing to export tampered audit chain");
+    }
+    let sel, es = db_prepare(db, """
+        SELECT seq, actor_id, request_id, action, resource_type, resource_id, detail_json, entry_hash, created_at_ms
+        FROM _kboot_audit_log
+        WHERE org_id = ? AND project_id = ? AND created_at_ms >= ? AND created_at_ms <= ?
+        ORDER BY seq ASC
+        """);
+    if kboot_ddd::is_err(es) { return 0, es; }
+    defer sqlite_finalize(sel);
+    let _ = sqlite_bind_text(sel, 1, org_id);
+    let _ = sqlite_bind_text(sel, 2, project_id);
+    let _ = sqlite_bind_int(sel, 3, from_ms);
+    let _ = sqlite_bind_int(sel, 4, to_ms);
+    var entries_json: u8[>..] = [];
+    entries_json.push('[');
+    var cnt: i64 = 0;
+    while sqlite_step(sel) == SQLITE_ROW {
+        var det: u8[>..] = []; stmt_text(sel, 6, det);
+        // Zero-secret audit policy (OPS-01 / KAudit)
+        if find(det[..], "BEGIN PRIVATE KEY") >= 0 || find(det[..], "Bearer ") >= 0 {
+            return 0, kboot_ddd::err_invariant("audit_secret_leak", "audit entry contains unredacted credential");
+        }
+        if cnt > 0 { entries_json.push(','); }
+        var act_id: u8[>..] = []; stmt_text(sel, 1, act_id);
+        var req_id: u8[>..] = []; stmt_text(sel, 2, req_id);
+        var act: u8[>..] = []; stmt_text(sel, 3, act);
+        var rk: u8[>..] = []; stmt_text(sel, 4, rk);
+        var rid: u8[>..] = []; stmt_text(sel, 5, rid);
+        var eh: u8[>..] = []; stmt_text(sel, 7, eh);
+        entries_json.append("{\"seq\":"); format(entries_json, sqlite_col_int(sel, 0));
+        entries_json.append(",\"actor_id\":"); json::format_string(entries_json, act_id[..]);
+        entries_json.append(",\"request_id\":"); json::format_string(entries_json, req_id[..]);
+        entries_json.append(",\"action\":"); json::format_string(entries_json, act[..]);
+        entries_json.append(",\"resource_kind\":"); json::format_string(entries_json, rk[..]);
+        entries_json.append(",\"resource_id\":"); json::format_string(entries_json, rid[..]);
+        entries_json.append(",\"entry_hash\":"); json::format_string(entries_json, eh[..]);
+        entries_json.append(",\"created_at_ms\":"); format(entries_json, sqlite_col_int(sel, 8));
+        entries_json.push('}');
+        cnt += 1;
+    }
+    entries_json.push(']');
+    orm_sha256_hex(entries_json[..], manifest_sha_out);
+    out.append("{\"org_id\":"); json::format_string(out, org_id);
+    out.append(",\"project_id\":"); json::format_string(out, project_id);
+    out.append(",\"count\":"); format(out, cnt);
+    out.append(",\"manifest_sha256\":"); json::format_string(out, manifest_sha_out[..]);
+    out.append(",\"entries\":"); out.append(entries_json[..]);
+    out.push('}');
+    return cnt, kboot_ddd::ok_err();
+}
+
+// ---------------------------------------------------------------------------
+// P3: Two-Phase Quota Reservation Ledger (`reserve -> settle / release / reclaim`)
+// Aligns with Kense OS INF-02 (zero oversell under multi-process contention).
+// Formally verified by `specs/tla/QuotaReservation.tla`.
+// ---------------------------------------------------------------------------
+
+const QUOTA_OK:           i32 = 1;
+const QUOTA_REPLAYED:     i32 = 2;
+const QUOTA_INSUFFICIENT: i32 = 3;
+const QUOTA_NOT_FOUND:    i32 = 4;
+
+fn init_quota_tables(db: const Db&) -> kboot_ddd::DomainError {
+    let e1 = db_exec(db, """
+        CREATE TABLE IF NOT EXISTS _kboot_quota_accounts (
+            account_key TEXT PRIMARY KEY,
+            period_id TEXT NOT NULL DEFAULT 'default',
+            total_limit BIGINT NOT NULL,
+            used_units BIGINT NOT NULL DEFAULT 0,
+            reserved_units BIGINT NOT NULL DEFAULT 0,
+            updated_at_ms BIGINT NOT NULL DEFAULT 0
+        );
+        """);
+    if kboot_ddd::is_err(e1) { return e1; }
+    return db_exec(db, """
+        CREATE TABLE IF NOT EXISTS _kboot_quota_reservations (
+            res_id TEXT PRIMARY KEY,
+            account_key TEXT NOT NULL,
+            reserved_units BIGINT NOT NULL,
+            settled_units BIGINT NOT NULL DEFAULT 0,
+            state TEXT NOT NULL DEFAULT 'reserved',
+            expires_at_ms BIGINT NOT NULL DEFAULT 0,
+            updated_at_ms BIGINT NOT NULL DEFAULT 0
+        );
+        """);
+}
+
+fn quota_set_limit(db: const Db&, account_key: const u8[:], period_id: const u8[:],
+                   total_limit: i64, now_ms: i64) -> kboot_ddd::DomainError {
+    if account_key.len == 0 || total_limit < 0 {
+        return kboot_ddd::err_validation("quota", "account_key and non-negative total_limit required");
+    }
+    let st, es = db_prepare(db, """
+        INSERT INTO _kboot_quota_accounts (account_key, period_id, total_limit, used_units, reserved_units, updated_at_ms)
+        VALUES (?, ?, ?, 0, 0, ?)
+        ON CONFLICT(account_key) DO UPDATE SET period_id = excluded.period_id, total_limit = excluded.total_limit, updated_at_ms = excluded.updated_at_ms
+        """);
+    if kboot_ddd::is_err(es) { return es; }
+    defer sqlite_finalize(st);
+    let _ = sqlite_bind_text(st, 1, account_key);
+    let _ = sqlite_bind_text(st, 2, if period_id.len > 0 { period_id } else { "default" });
+    let _ = sqlite_bind_int(st, 3, total_limit);
+    let _ = sqlite_bind_int(st, 4, now_ms);
+    if sqlite_step(st) != SQLITE_DONE { return kboot_ddd::err_infra("quota_init", "failed setting quota limit"); }
+    return kboot_ddd::ok_err();
+}
+
+// Atomically reserve `units` for `res_id`. Idempotent on duplicate `res_id`; fails closed if insufficient.
+fn quota_reserve(db: const Db&, account_key: const u8[:], res_id: const u8[:],
+                 units: i64, now_ms: i64, ttl_ms: i64) -> i32, kboot_ddd::DomainError {
+    if account_key.len == 0 || res_id.len == 0 || units <= 0 || ttl_ms <= 0 {
+        return 0, kboot_ddd::err_validation("quota_reserve", "valid account_key, res_id, positive units & ttl required");
+    }
+    let eb = db_begin(db);
+    if kboot_ddd::is_err(eb) { return 0, eb; }
+    let dup, ed = db_prepare(db, "SELECT reserved_units, state FROM _kboot_quota_reservations WHERE res_id = ? LIMIT 1");
+    if kboot_ddd::is_err(ed) { let _ = db_rollback(db); return 0, ed; }
+    let _ = sqlite_bind_text(dup, 1, res_id);
+    if sqlite_step(dup) == SQLITE_ROW {
+        let ex_u = sqlite_col_int(dup, 0);
+        sqlite_finalize(dup);
+        let _ = db_rollback(db);
+        if ex_u == units { return QUOTA_REPLAYED, kboot_ddd::ok_err(); }
+        return 0, kboot_ddd::err_concurrency("quota res_id reused with different units");
+    }
+    sqlite_finalize(dup);
+
+    let up, eu = db_prepare(db, """
+        UPDATE _kboot_quota_accounts
+        SET reserved_units = reserved_units + ?, updated_at_ms = ?
+        WHERE account_key = ? AND (used_units + reserved_units + ?) <= total_limit
+        """);
+    if kboot_ddd::is_err(eu) { let _ = db_rollback(db); return 0, eu; }
+    let _ = sqlite_bind_int(up, 1, units);
+    let _ = sqlite_bind_int(up, 2, now_ms);
+    let _ = sqlite_bind_text(up, 3, account_key);
+    let _ = sqlite_bind_int(up, 4, units);
+    let urc = sqlite_step(up);
+    sqlite_finalize(up);
+    if urc != SQLITE_DONE || sqlite_changes(db.handle) <= 0 {
+        let _ = db_rollback(db);
+        return QUOTA_INSUFFICIENT, kboot_ddd::err_concurrency("insufficient quota for reservation");
+    }
+
+    let ins, ei = db_prepare(db, """
+        INSERT INTO _kboot_quota_reservations (res_id, account_key, reserved_units, settled_units, state, expires_at_ms, updated_at_ms)
+        VALUES (?, ?, ?, 0, 'reserved', ?, ?)
+        """);
+    if kboot_ddd::is_err(ei) { let _ = db_rollback(db); return 0, ei; }
+    let _ = sqlite_bind_text(ins, 1, res_id);
+    let _ = sqlite_bind_text(ins, 2, account_key);
+    let _ = sqlite_bind_int(ins, 3, units);
+    let _ = sqlite_bind_int(ins, 4, now_ms + ttl_ms);
+    let _ = sqlite_bind_int(ins, 5, now_ms);
+    let irc = sqlite_step(ins);
+    sqlite_finalize(ins);
+    if irc != SQLITE_DONE { let _ = db_rollback(db); return 0, kboot_ddd::err_infra("quota_res_ins", "failed recording reservation"); }
+    let ec = db_commit(db);
+    if kboot_ddd::is_err(ec) { return 0, ec; }
+    return QUOTA_OK, kboot_ddd::ok_err();
+}
+
+// Atomically settle a reservation with `actual_units` (0 <= actual_units <= reserved_units), refunding unused hold.
+fn quota_settle(db: const Db&, res_id: const u8[:], actual_units: i64, now_ms: i64) -> i32, kboot_ddd::DomainError {
+    if res_id.len == 0 || actual_units < 0 {
+        return 0, kboot_ddd::err_validation("quota_settle", "res_id and non-negative actual_units required");
+    }
+    let eb = db_begin(db);
+    if kboot_ddd::is_err(eb) { return 0, eb; }
+    let sel, es = db_prepare(db, "SELECT account_key, reserved_units, settled_units, state FROM _kboot_quota_reservations WHERE res_id = ? LIMIT 1");
+    if kboot_ddd::is_err(es) { let _ = db_rollback(db); return 0, es; }
+    let _ = sqlite_bind_text(sel, 1, res_id);
+    if sqlite_step(sel) != SQLITE_ROW {
+        sqlite_finalize(sel);
+        let _ = db_rollback(db);
+        return QUOTA_NOT_FOUND, kboot_ddd::err_not_found("reservation", "quota reservation not found");
+    }
+    var akey: u8[>..] = []; stmt_text(sel, 0, akey);
+    let res_u = sqlite_col_int(sel, 1);
+    let set_u = sqlite_col_int(sel, 2);
+    var st: u8[>..] = []; stmt_text(sel, 3, st);
+    sqlite_finalize(sel);
+
+    if st[..] == "settled" {
+        let _ = db_rollback(db);
+        if set_u == actual_units { return QUOTA_REPLAYED, kboot_ddd::ok_err(); }
+        return 0, kboot_ddd::err_concurrency("reservation already settled with different amount");
+    }
+    if st[..] != "reserved" {
+        let _ = db_rollback(db);
+        return 0, kboot_ddd::err_concurrency("cannot settle released reservation");
+    }
+    if actual_units > res_u {
+        let _ = db_rollback(db);
+        return QUOTA_INSUFFICIENT, kboot_ddd::err_validation("actual_units", "actual_units exceeds reserved_units");
+    }
+
+    let ur, eur = db_prepare(db, """
+        UPDATE _kboot_quota_reservations SET settled_units = ?, state = 'settled', updated_at_ms = ?
+        WHERE res_id = ? AND state = 'reserved'
+        """);
+    if kboot_ddd::is_err(eur) { let _ = db_rollback(db); return 0, eur; }
+    let _ = sqlite_bind_int(ur, 1, actual_units);
+    let _ = sqlite_bind_int(ur, 2, now_ms);
+    let _ = sqlite_bind_text(ur, 3, res_id);
+    let urc = sqlite_step(ur);
+    sqlite_finalize(ur);
+    if urc != SQLITE_DONE || sqlite_changes(db.handle) <= 0 {
+        let _ = db_rollback(db);
+        return 0, kboot_ddd::err_concurrency("concurrent reservation state transition");
+    }
+
+    let ua, eua = db_prepare(db, """
+        UPDATE _kboot_quota_accounts
+        SET reserved_units = reserved_units - ?, used_units = used_units + ?, updated_at_ms = ?
+        WHERE account_key = ?
+        """);
+    if kboot_ddd::is_err(eua) { let _ = db_rollback(db); return 0, eua; }
+    let _ = sqlite_bind_int(ua, 1, res_u);
+    let _ = sqlite_bind_int(ua, 2, actual_units);
+    let _ = sqlite_bind_int(ua, 3, now_ms);
+    let _ = sqlite_bind_text(ua, 4, akey[..]);
+    let _ = sqlite_step(ua);
+    sqlite_finalize(ua);
+    let ec = db_commit(db);
+    if kboot_ddd::is_err(ec) { return 0, ec; }
+    return QUOTA_OK, kboot_ddd::ok_err();
+}
+
+// Atomically release an unsettled reservation back to available pool (idempotent on replay; rejects settled).
+fn quota_release(db: const Db&, res_id: const u8[:], now_ms: i64) -> i32, kboot_ddd::DomainError {
+    if res_id.len == 0 { return 0, kboot_ddd::err_validation("res_id", "res_id required"); }
+    let eb = db_begin(db);
+    if kboot_ddd::is_err(eb) { return 0, eb; }
+    let sel, es = db_prepare(db, "SELECT account_key, reserved_units, state FROM _kboot_quota_reservations WHERE res_id = ? LIMIT 1");
+    if kboot_ddd::is_err(es) { let _ = db_rollback(db); return 0, es; }
+    let _ = sqlite_bind_text(sel, 1, res_id);
+    if sqlite_step(sel) != SQLITE_ROW {
+        sqlite_finalize(sel);
+        let _ = db_rollback(db);
+        return QUOTA_NOT_FOUND, kboot_ddd::err_not_found("reservation", "quota reservation not found");
+    }
+    var akey: u8[>..] = []; stmt_text(sel, 0, akey);
+    let res_u = sqlite_col_int(sel, 1);
+    var st: u8[>..] = []; stmt_text(sel, 2, st);
+    sqlite_finalize(sel);
+    if st[..] == "released" { let _ = db_rollback(db); return QUOTA_REPLAYED, kboot_ddd::ok_err(); }
+    if st[..] != "reserved" { let _ = db_rollback(db); return 0, kboot_ddd::err_concurrency("cannot release settled reservation"); }
+
+    let ur, eur = db_prepare(db, "UPDATE _kboot_quota_reservations SET state = 'released', updated_at_ms = ? WHERE res_id = ? AND state = 'reserved'");
+    if kboot_ddd::is_err(eur) { let _ = db_rollback(db); return 0, eur; }
+    let _ = sqlite_bind_int(ur, 1, now_ms);
+    let _ = sqlite_bind_text(ur, 2, res_id);
+    let urc = sqlite_step(ur);
+    sqlite_finalize(ur);
+    if urc != SQLITE_DONE || sqlite_changes(db.handle) <= 0 {
+        let _ = db_rollback(db);
+        return 0, kboot_ddd::err_concurrency("concurrent release race");
+    }
+    let ua, eua = db_prepare(db, "UPDATE _kboot_quota_accounts SET reserved_units = reserved_units - ?, updated_at_ms = ? WHERE account_key = ?");
+    if kboot_ddd::is_err(eua) { let _ = db_rollback(db); return 0, eua; }
+    let _ = sqlite_bind_int(ua, 1, res_u);
+    let _ = sqlite_bind_int(ua, 2, now_ms);
+    let _ = sqlite_bind_text(ua, 3, akey[..]);
+    let _ = sqlite_step(ua);
+    sqlite_finalize(ua);
+    let ec = db_commit(db);
+    if kboot_ddd::is_err(ec) { return 0, ec; }
+    return QUOTA_OK, kboot_ddd::ok_err();
+}
+
+// Reclaim all expired `reserved` holds whose TTL elapsed (worker crash recovery). Returns count reclaimed.
+fn quota_reclaim_expired(db: const Db&, now_ms: i64) -> i64 {
+    var ids: u8[..127][>..<] = [];
+    let sel, es = db_prepare(db, "SELECT res_id FROM _kboot_quota_reservations WHERE state = 'reserved' AND expires_at_ms <= ?");
+    if kboot_ddd::is_err(es) { return 0; }
+    let _ = sqlite_bind_int(sel, 1, now_ms);
+    while sqlite_step(sel) == SQLITE_ROW && ids.len < 256 {
+        var r: u8[>..] = []; stmt_text(sel, 0, r);
+        ids.push(kboot_ddd::clip(r[..], 127));
+    }
+    sqlite_finalize(sel);
+    var reclaimed: i64 = 0;
+    for i in ids.len {
+        let st, err = quota_release(db, ids[i][..], now_ms);
+        if !kboot_ddd::is_err(err) && st == QUOTA_OK { reclaimed += 1; }
+    }
+    return reclaimed;
+}
+
+fn quota_balance(db: const Db&, account_key: const u8[:], limit_out: i64&,
+                 used_out: i64&, reserved_out: i64&, avail_out: i64&) -> bool {
+    let sel, es = db_prepare(db, "SELECT total_limit, used_units, reserved_units FROM _kboot_quota_accounts WHERE account_key = ? LIMIT 1");
+    if kboot_ddd::is_err(es) { return false; }
+    defer sqlite_finalize(sel);
+    let _ = sqlite_bind_text(sel, 1, account_key);
+    if sqlite_step(sel) != SQLITE_ROW { return false; }
+    limit_out = sqlite_col_int(sel, 0);
+    used_out = sqlite_col_int(sel, 1);
+    reserved_out = sqlite_col_int(sel, 2);
+    avail_out = limit_out - used_out - reserved_out;
+    return true;
+}
