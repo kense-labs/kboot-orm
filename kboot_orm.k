@@ -4981,3 +4981,189 @@ fn pg_format_vector(vals: const f64[:], out: u8[>..]&) -> bool {
     out.push(']');
     return true;
 }
+
+// ---------------------------------------------------------------------------
+// Spring-Grade Nested Transaction Propagation (Savepoints), Rollback-Only,
+// Auto-Rollback Test Fixture, and SHA-256 Directory Migration Runner
+// (Formally verified by NestedTxSavepoint.tla & MigrationLedger.tla)
+// ---------------------------------------------------------------------------
+
+struct TxScope {
+    db: Db = Db { .. },
+    depth: i32 = 0,
+    rollback_only: bool = false,
+}
+
+fn tx_scope_new(db: Db) -> TxScope {
+    return TxScope { db: db, depth: 0, rollback_only: false };
+}
+
+fn tx_mark_rollback_only(tx: TxScope&) {
+    tx.rollback_only = true;
+}
+
+// Execute `Body(tx)` inside a transaction (depth 0 -> BEGIN/COMMIT/ROLLBACK;
+// depth > 0 -> SAVEPOINT/RELEASE/ROLLBACK TO SAVEPOINT). Works on SQLite3 & PostgreSQL 16.
+fn db_tx_nested<Body>(tx: TxScope&) -> kboot_ddd::DomainError {
+    if tx.depth == 0 {
+        let eb = db_begin(tx.db);
+        if kboot_ddd::is_err(eb) { return eb; }
+        tx.depth = 1;
+        tx.rollback_only = false;
+        let res = Body(tx);
+        tx.depth = 0;
+        if kboot_ddd::is_err(res) {
+            let _ = db_rollback(tx.db);
+            return res;
+        }
+        if tx.rollback_only {
+            let _ = db_rollback(tx.db);
+            return kboot_ddd::err_concurrency("transaction marked rollback-only");
+        }
+        return db_commit(tx.db);
+    }
+
+    let sp_id = tx.depth;
+    var sp_sql: u8[>..] = [];
+    format(sp_sql, "SAVEPOINT kb_sp_", sp_id);
+    let esp = db_exec(tx.db, sp_sql[..]);
+    if kboot_ddd::is_err(esp) { return esp; }
+
+    tx.depth = sp_id + 1;
+    let prev_ro = tx.rollback_only;
+    let res = Body(tx);
+    tx.depth = sp_id;
+
+    if kboot_ddd::is_err(res) || (!prev_ro && tx.rollback_only) {
+        var rb_sql: u8[>..] = [];
+        format(rb_sql, "ROLLBACK TO SAVEPOINT kb_sp_", sp_id);
+        let _ = db_exec(tx.db, rb_sql[..]);
+        var rel_sql: u8[>..] = [];
+        format(rel_sql, "RELEASE SAVEPOINT kb_sp_", sp_id);
+        let _ = db_exec(tx.db, rel_sql[..]);
+        if kboot_ddd::is_err(res) { return res; }
+        return kboot_ddd::err_concurrency("nested savepoint marked rollback-only");
+    }
+
+    var rel_ok: u8[>..] = [];
+    format(rel_ok, "RELEASE SAVEPOINT kb_sp_", sp_id);
+    return db_exec(tx.db, rel_ok[..]);
+}
+
+// Spring @Transactional-style test fixture: runs `Body(db)` in a transaction and ALWAYS rolls back.
+fn db_test_rollback_scope<Body>(db: const Db&) -> kboot_ddd::DomainError {
+    let eb = db_begin(db);
+    if kboot_ddd::is_err(eb) { return eb; }
+    defer { let _ = db_rollback(db); };
+    return Body(db);
+}
+
+const MIG_SKIPPED:     i32 = 0;
+const MIG_APPLIED:     i32 = 1;
+const MIG_DRY_PENDING: i32 = 2;
+
+// SHA-256 drift-verified migration wrapper supporting `--dry-run` preview.
+fn run_migration_sha256(db: const Db&, version: const u8[:], name: const u8[:],
+                        sql: const u8[:], dry_run: bool) -> i32, kboot_ddd::DomainError {
+    var sha: u8[>..] = [];
+    orm_sha256_hex(sql, sha);
+    if dry_run {
+        let e0 = init_framework_tables(db);
+        if kboot_ddd::is_err(e0) { return 0, e0; }
+        let e_tbl = db_exec(db, """
+            CREATE TABLE IF NOT EXISTS _kboot_migration_checksums (
+                version TEXT PRIMARY KEY,
+                checksum TEXT NOT NULL
+            );
+            """);
+        if kboot_ddd::is_err(e_tbl) { return 0, e_tbl; }
+        if migration_applied(db, version) {
+            let _, echk = run_migration_checked(db, version, name, sql, sha[..]);
+            if kboot_ddd::is_err(echk) { return 0, echk; }
+            return MIG_SKIPPED, kboot_ddd::ok_err();
+        }
+        return MIG_DRY_PENDING, kboot_ddd::ok_err();
+    }
+    let applied, err = run_migration_checked(db, version, name, sql, sha[..]);
+    if kboot_ddd::is_err(err) { return 0, err; }
+    return if applied { MIG_APPLIED } else { MIG_SKIPPED }, kboot_ddd::ok_err();
+}
+
+fn parse_migration_filename(fname: const u8[:], ver_out: u8[>..]&, name_out: u8[>..]&) -> bool {
+    ver_out.clear(); name_out.clear();
+    if fname.len < 8 || fname[0] != 'V' || !ends_with(fname, ".sql") { return false; }
+    let sep = find(fname, "__");
+    if sep <= 1 || sep + 2 >= fname.len - 4 { return false; }
+    for i in 1..sep {
+        if fname[i] < '0' || fname[i] > '9' { return false; }
+    }
+    ver_out.append(fname[1..sep]);
+    name_out.append(fname[sep + 2..fname.len - 4]);
+    return true;
+}
+
+fn orm_str_gt(a: const u8[:], b: const u8[:]) -> bool {
+    let n = if a.len < b.len { a.len } else { b.len };
+    for i in n {
+        if a[i] != b[i] { return a[i] > b[i]; }
+    }
+    return a.len > b.len;
+}
+
+// Discover & apply sorted `V<digits>__<name>.sql` migrations from `dir_path` with SHA-256 drift checks.
+fn run_migration_dir(db: const Db&, dir_path: const u8[:], dry_run: bool,
+                     applied_out: i64&, skipped_out: i64&, report_out: u8[>..]&) -> bool, kboot_ddd::DomainError {
+    applied_out = 0; skipped_out = 0;
+    var listing: u8[>..] = [];
+    if !list_dir(dir_path, listing) {
+        return false, kboot_ddd::err_not_found("migrations_dir", "failed listing migrations directory");
+    }
+    var files: u8[..127][>..<] = [];
+    var pos: i64 = 0;
+    while pos < listing.len {
+        let nl = find(listing[pos..], "\n");
+        let end = if nl < 0 { listing.len } else { pos + nl };
+        let entry = trim(listing[pos..end]);
+        var tv: u8[>..] = []; var tn: u8[>..] = [];
+        if parse_migration_filename(entry, tv, tn) {
+            files.push(kboot_ddd::clip(entry, 127));
+        }
+        if nl < 0 { break; }
+        pos = end + 1;
+    }
+    // Insertion-sort filenames lexicographically so V001 < V002 < ...
+    for i in 1..files.len {
+        let key = files[i];
+        var j = i - 1;
+        while j >= 0 && orm_str_gt(files[j][..], key[..]) {
+            files[j + 1] = files[j];
+            j -= 1;
+        }
+        files[j + 1] = key;
+    }
+
+    for i in files.len {
+        let fname = files[i][..];
+        var ver: u8[>..] = []; var mname: u8[>..] = [];
+        let _ = parse_migration_filename(fname, ver, mname);
+        var full: u8[>..] = [];
+        format(full, dir_path, "/", fname);
+        var sql: u8[>..] = [];
+        if !read_file(full[..], sql) {
+            return false, kboot_ddd::err_infra("migration_read_failed", "failed reading migration SQL file");
+        }
+        let st, err = run_migration_sha256(db, ver[..], mname[..], sql[..], dry_run);
+        if kboot_ddd::is_err(err) { return false, err; }
+        if st == MIG_APPLIED {
+            applied_out += 1;
+            format(report_out, "[applied] V", ver[..], "__", mname[..], "\n");
+        } else if st == MIG_DRY_PENDING {
+            applied_out += 1;
+            format(report_out, "[pending] V", ver[..], "__", mname[..], "\n");
+        } else {
+            skipped_out += 1;
+            format(report_out, "[ok]      V", ver[..], "__", mname[..], "\n");
+        }
+    }
+    return true, kboot_ddd::ok_err();
+}

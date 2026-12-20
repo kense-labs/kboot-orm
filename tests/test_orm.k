@@ -642,5 +642,59 @@ fn main() {
     var vout: u8[>..] = [];
     assert(kboot_orm::pg_format_vector(vec3[..], vout) && find(vout, "[0.25") == 0 && vout[vout.len - 1] == ']');
 
+    // Nested Savepoint Transaction Propagation, Rollback-Only, Auto-Rollback Test Fixture & SHA-256 Dir Migrations
+    var txdb, etxd = kboot_orm::db_open_sqlite(":memory:");
+    assert(etxd.is_ok());
+    defer kboot_orm::db_close(txdb);
+    assert(kboot_orm::db_exec(txdb, "CREATE TABLE sp_items (id INTEGER PRIMARY KEY, name TEXT NOT NULL);").is_ok());
+    var tx = kboot_orm::tx_scope_new(txdb);
+    // Outer commits item 1; inner savepoint 1 fails & rolls back item 2; inner savepoint 2 succeeds & commits item 3
+    let etx1 = kboot_orm::db_tx_nested(tx) { t1 =>
+        let _ = kboot_orm::db_exec(t1.db, "INSERT INTO sp_items (id, name) VALUES (1, 'outer')");
+        let einner_fail = kboot_orm::db_tx_nested(t1) { t2 =>
+            let _ = kboot_orm::db_exec(t2.db, "INSERT INTO sp_items (id, name) VALUES (2, 'inner_fail')");
+            kboot_ddd::err_validation("x", "abort savepoint")
+        };
+        assert(einner_fail.is_err());
+        kboot_orm::db_tx_nested(t1) { t2 =>
+            kboot_orm::db_exec(t2.db, "INSERT INTO sp_items (id, name) VALUES (3, 'inner_ok')")
+        }
+    };
+    assert(etx1.is_ok() && tx.depth == 0);
+    // Verify rows 1 and 3 committed, row 2 rolled back!
+    let sc1, esc1 = kboot_orm::db_prepare(txdb, "SELECT count(*) FROM sp_items");
+    assert(esc1.is_ok() && kboot_orm::sqlite_step(sc1) == kboot_orm::SQLITE_ROW);
+    assert(kboot_orm::sqlite_col_int(sc1, 0) == 2);
+    kboot_orm::sqlite_finalize(sc1);
+
+    // tx_mark_rollback_only inside nested savepoint aborts the ENTIRE outer transaction!
+    let etx_ro = kboot_orm::db_tx_nested(tx) { t1 =>
+        let _ = kboot_orm::db_exec(t1.db, "INSERT INTO sp_items (id, name) VALUES (4, 'outer_ro')");
+        let _ = kboot_orm::db_tx_nested(t1) { t2 =>
+            kboot_orm::tx_mark_rollback_only(t2);
+            kboot_ddd::ok_err()
+        };
+        kboot_ddd::ok_err()
+    };
+    assert(etx_ro.is_err() && tx.depth == 0);
+    // db_test_rollback_scope ALWAYS rolls back even on ok_err()!
+    let erbf = kboot_orm::db_test_rollback_scope(txdb) { tdb =>
+        kboot_orm::db_exec(tdb, "INSERT INTO sp_items (id, name) VALUES (99, 'ephemeral')")
+    };
+    assert(erbf.is_ok());
+    let sc2, _ = kboot_orm::db_prepare(txdb, "SELECT count(*) FROM sp_items");
+    assert(kboot_orm::sqlite_step(sc2) == kboot_orm::SQLITE_ROW && kboot_orm::sqlite_col_int(sc2, 0) == 2);
+    kboot_orm::sqlite_finalize(sc2);
+
+    // SHA-256 dry-run, apply, idempotent skip & tamper drift detection
+    let md1, emd1 = kboot_orm::run_migration_sha256(txdb, "001", "create_widgets", "CREATE TABLE widgets (id INT);", true);
+    assert(emd1.is_ok() && md1 == kboot_orm::MIG_DRY_PENDING);
+    let ma1, ema1 = kboot_orm::run_migration_sha256(txdb, "001", "create_widgets", "CREATE TABLE widgets (id INT);", false);
+    assert(ema1.is_ok() && ma1 == kboot_orm::MIG_APPLIED);
+    let ms1, ems1 = kboot_orm::run_migration_sha256(txdb, "001", "create_widgets", "CREATE TABLE widgets (id INT);", false);
+    assert(ems1.is_ok() && ms1 == kboot_orm::MIG_SKIPPED);
+    let _, edrift = kboot_orm::run_migration_sha256(txdb, "001", "create_widgets", "CREATE TABLE widgets (id TEXT);", false);
+    assert(edrift.is_err());
+
     print("kboot_orm tests passed");
 }
