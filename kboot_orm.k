@@ -36,6 +36,7 @@ let SQLITE_TYPE_TEXT: i32 = 3;
 let SQLITE_TYPE_BLOB: i32 = 4;
 let SQLITE_TYPE_NULL: i32 = 5;
 let SQLITE_OPEN_READONLY: i32 = 1;
+let SQLITE_OPEN_READWRITE: i32 = 2;
 let SQLITE_OPEN_READWRITE_CREATE: i32 = 6; // SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
 let SQLITE_TRANSIENT: u64 = 0xFFFFFFFFFFFFFFFF;
 
@@ -376,7 +377,7 @@ fn db_restore_from_file(db: const Db&, src_path: const u8[:]) -> kboot_ddd::Doma
     if dst_raw == 0 { return kboot_ddd::err_infra("db_restore", "sqlite connection closed"); }
     var cpath: u8[>..] = []; cpath.append(src_path); cpath.push(0);
     var src_raw: u64 = 0;
-    if raw_sqlite3_open_v2(cpath[0], src_raw, SQLITE_OPEN_READONLY, 0) != SQLITE_OK || src_raw == 0 {
+    if raw_sqlite3_open_v2(cpath[0], src_raw, SQLITE_OPEN_READWRITE, 0) != SQLITE_OK || src_raw == 0 {
         if src_raw != 0 { let _ = raw_sqlite3_close_v2(src_raw); }
         return kboot_ddd::err_infra("db_restore", "failed to open snapshot source");
     }
@@ -4326,4 +4327,657 @@ fn lock_fence_check(db: const Db&, lock: const DistributedLock&, now_ms: i64) ->
     let _ = sqlite_bind_int(sel, 3, lock.lease_epoch);
     let _ = sqlite_bind_int(sel, 4, now_ms);
     return sqlite_step(sel) == SQLITE_ROW;
+}
+
+// ---------------------------------------------------------------------------
+// Kense OS Production Multi-Connection Pool with Tenant RLS Reset & Fencing
+// (Formally verified by specs/tla/TenantPoolIsolation.tla)
+// ---------------------------------------------------------------------------
+
+const POOL_SLOT_EMPTY: i32 = 0;
+const POOL_SLOT_IDLE: i32 = 1;
+const POOL_SLOT_CHECKED_OUT: i32 = 2;
+const POOL_SLOT_RESETTING: i32 = 3;
+
+struct DbPoolConfig {
+    url: u8[..255] = "",
+    max_conns: i32 = 8,
+    acquire_timeout_ms: i32 = 5000,
+    reset_on_release: bool = true,
+}
+
+struct DbPool {
+    ptr: u64 = 0,
+    is_pg: bool = false,
+    url: u8[..255] = "",
+}
+
+struct PooledConn {
+    pool_ptr: u64 = 0,
+    slot_idx: i32 = -1,
+    lease_gen: i64 = 0,
+    db: Db = Db { .. },
+    tenant_bound: bool = false,
+    tenant_org: u8[..63] = "",
+    tenant_project: u8[..63] = "",
+}
+
+struct DbPoolStats {
+    max_conns: i32 = 0,
+    active_conns: i64 = 0,
+    idle_conns: i64 = 0,
+    total_checkouts: i64 = 0,
+    total_resets: i64 = 0,
+    evicted_dirty_conns: i64 = 0,
+    rejected_stale_releases: i64 = 0,
+}
+
+// Process-shared heap layout (allocated via ffi::alloc so all OS threads share identical pool state):
+// Header (10 x i64 = 80B):
+//   0: active (1/0), 1: mu, 2: cv, 3: max_conns, 4: acquire_timeout_ms,
+//   5: reset_on_release, 6: total_checkouts, 7: total_resets, 8: evicted_dirty_conns, 9: rejected_stale_releases
+// Slots (32 x 4 x i64 = 1024B starting at byte offset 80):
+//   +0: state (EMPTY=0, IDLE=1, CHECKED_OUT=2, RESETTING=3)
+//   +8: lease_gen (strictly monotonic per-slot fencing token)
+//   +16: db_handle (u64 stored as i64)
+//   +24: last_used_ms
+const POOL_HDR_BYTES: i64 = 80;
+const POOL_SLOT_STRIDE: i64 = 32;
+const POOL_TOTAL_BYTES: i64 = 80 + 32 * 32;
+
+fn pool_ld(base: u64, off: i64) -> i64 { return ffi::atomic_load_i64(base + (off as u64)); }
+fn pool_st(base: u64, off: i64, v: i64) { ffi::atomic_store_i64(base + (off as u64), v); }
+fn pool_slot_off(slot_idx: i32, field_off: i64) -> i64 { return POOL_HDR_BYTES + (slot_idx * POOL_SLOT_STRIDE) + field_off; }
+
+fn db_pool_open(cfg: DbPoolConfig) -> DbPool, kboot_ddd::DomainError {
+    if cfg.url.len == 0 {
+        return DbPool { .. }, kboot_ddd::err_validation("url", "database pool URL is required");
+    }
+    let eff_max = if cfg.max_conns <= 0 { 8 } else if cfg.max_conns > 32 { 32 } else { cfg.max_conns };
+    let eff_to = if cfg.acquire_timeout_ms <= 0 { 5000 } else { cfg.acquire_timeout_ms };
+
+    let ptr = ffi::alloc(POOL_TOTAL_BYTES);
+    if ptr == 0 {
+        return DbPool { .. }, kboot_ddd::err_infra("db_pool_oom", "failed allocating shared DbPool block");
+    }
+    let mu = ffi::mutex_new();
+    let cv = ffi::cond_new();
+    if mu == 0 || cv == 0 {
+        if mu != 0 { ffi::mutex_free(mu); }
+        if cv != 0 { ffi::cond_free(cv); }
+        ffi::free(ptr);
+        return DbPool { .. }, kboot_ddd::err_infra("db_pool_sync_failed", "failed initializing DbPool mutex/condvar");
+    }
+
+    for i in (POOL_TOTAL_BYTES / 8) {
+        pool_st(ptr, i * 8, 0);
+    }
+    pool_st(ptr, 0, 1);
+    pool_st(ptr, 8, mu as! i64);
+    pool_st(ptr, 16, cv as! i64);
+    pool_st(ptr, 24, eff_max);
+    pool_st(ptr, 32, eff_to);
+    pool_st(ptr, 40, if cfg.reset_on_release { 1 } else { 0 });
+
+    let is_pg = starts_with(cfg.url[..], "postgres://") || starts_with(cfg.url[..], "postgresql://");
+    // Pre-warm all `eff_max` pool connections on the owning thread so every spawned OS worker thread
+    // inherits valid underlying driver handles while sharing the process-wide pool checkout table.
+    let now = kboot_ddd::now_ms();
+    for i in eff_max {
+        var d, e = db_open_url(cfg.url[..]);
+        if kboot_ddd::is_err(e) {
+            for j in i {
+                let h = pool_ld(ptr, pool_slot_off(j, 16)) as! u64;
+                if h != 0 {
+                    var cd = Db { handle: h, driver: if is_pg { "postgres" } else { "sqlite" } };
+                    db_close(cd);
+                }
+            }
+            ffi::cond_free(cv);
+            ffi::mutex_free(mu);
+            ffi::free(ptr);
+            return DbPool { .. }, e;
+        }
+        pool_st(ptr, pool_slot_off(i, 0), POOL_SLOT_IDLE);
+        pool_st(ptr, pool_slot_off(i, 8), 0);
+        pool_st(ptr, pool_slot_off(i, 16), d.handle as! i64);
+        pool_st(ptr, pool_slot_off(i, 24), now);
+    }
+    return DbPool { ptr: ptr, is_pg: is_pg, url: cfg.url }, kboot_ddd::ok_err();
+}
+
+fn db_pool_acquire(pool: const DbPool&, conn_out: PooledConn&) -> kboot_ddd::DomainError {
+    if pool.ptr == 0 {
+        return kboot_ddd::err_infra("db_pool_invalid", "invalid DbPool handle");
+    }
+    let ptr = pool.ptr;
+    let mu = pool_ld(ptr, 8) as! u64;
+    let cv = pool_ld(ptr, 16) as! u64;
+    let max_c = pool_ld(ptr, 24) as! i32;
+    let to_ms = pool_ld(ptr, 32);
+    let deadline = kboot_ddd::now_ms() + to_ms;
+    let drv = if pool.is_pg { "postgres" } else { "sqlite" };
+
+    ffi::mutex_lock(mu);
+    while true {
+        if pool_ld(ptr, 0) == 0 {
+            ffi::mutex_unlock(mu);
+            return kboot_ddd::err_infra("db_pool_closed", "DbPool is closed");
+        }
+        // Pass 1: reuse an already-clean POOL_SLOT_IDLE connection
+        var found_slot: i32 = -1;
+        var lease_gen: i64 = 0;
+        var db_h: u64 = 0;
+        for i in max_c {
+            if pool_ld(ptr, pool_slot_off(i, 0)) == POOL_SLOT_IDLE {
+                let ng = pool_ld(ptr, pool_slot_off(i, 8)) + 1;
+                pool_st(ptr, pool_slot_off(i, 0), POOL_SLOT_CHECKED_OUT);
+                pool_st(ptr, pool_slot_off(i, 8), ng);
+                pool_st(ptr, pool_slot_off(i, 24), kboot_ddd::now_ms());
+                pool_st(ptr, 48, pool_ld(ptr, 48) + 1);
+                found_slot = i;
+                lease_gen = ng;
+                db_h = pool_ld(ptr, pool_slot_off(i, 16)) as! u64;
+                break;
+            }
+        }
+        if found_slot >= 0 {
+            ffi::mutex_unlock(mu);
+            conn_out = PooledConn {
+                pool_ptr: ptr,
+                slot_idx: found_slot,
+                lease_gen: lease_gen,
+                db: Db { handle: db_h, driver: drv },
+                tenant_bound: false,
+                tenant_org: "",
+                tenant_project: "",
+            };
+            return kboot_ddd::ok_err();
+        }
+        // Pass 2: if a slot was evicted to EMPTY after a dirty reset, dial a replacement connection
+        for i in max_c {
+            if pool_ld(ptr, pool_slot_off(i, 0)) == POOL_SLOT_EMPTY {
+                let ng = pool_ld(ptr, pool_slot_off(i, 8)) + 1;
+                pool_st(ptr, pool_slot_off(i, 0), POOL_SLOT_CHECKED_OUT);
+                pool_st(ptr, pool_slot_off(i, 8), ng);
+                pool_st(ptr, 48, pool_ld(ptr, 48) + 1);
+                found_slot = i;
+                lease_gen = ng;
+                break;
+            }
+        }
+        if found_slot >= 0 {
+            ffi::mutex_unlock(mu);
+            let fresh_db, oe = db_open_url(pool.url[..]);
+            if kboot_ddd::is_err(oe) {
+                ffi::mutex_lock(mu);
+                if pool_ld(ptr, pool_slot_off(found_slot, 8)) == lease_gen {
+                    pool_st(ptr, pool_slot_off(found_slot, 0), POOL_SLOT_EMPTY);
+                    pool_st(ptr, pool_slot_off(found_slot, 16), 0);
+                }
+                ffi::cond_signal(cv);
+                ffi::mutex_unlock(mu);
+                return oe;
+            }
+            ffi::mutex_lock(mu);
+            pool_st(ptr, pool_slot_off(found_slot, 16), fresh_db.handle as! i64);
+            pool_st(ptr, pool_slot_off(found_slot, 24), kboot_ddd::now_ms());
+            ffi::mutex_unlock(mu);
+            conn_out = PooledConn {
+                pool_ptr: ptr,
+                slot_idx: found_slot,
+                lease_gen: lease_gen,
+                db: fresh_db,
+                tenant_bound: false,
+                tenant_org: "",
+                tenant_project: "",
+            };
+            return kboot_ddd::ok_err();
+        }
+
+        let rem = deadline - kboot_ddd::now_ms();
+        if rem <= 0 {
+            ffi::mutex_unlock(mu);
+            return kboot_ddd::err_infra("db_pool_timeout", "timed out waiting for database pool connection");
+        }
+        let wait_ms = if rem > 25 { 25 } else { rem };
+        let _ = ffi::cond_timedwait_ms(cv, mu, wait_ms);
+    }
+    ffi::mutex_unlock(mu);
+    return kboot_ddd::err_infra("db_pool_timeout", "timed out waiting for database pool connection");
+}
+
+// Bind a validated Kense OS tenant scope to this checked-out connection.
+// On PostgreSQL, applies transaction-local RLS GUC variables (`app.org_id`, `app.project_id`, `app.actor_id`).
+fn db_pool_bind_tenant(conn: PooledConn&, scope: const kboot_ddd::ProjectScope&) -> kboot_ddd::DomainError {
+    let ve = kboot_ddd::project_scope_validate(scope);
+    if kboot_ddd::is_err(ve) { return ve; }
+    if conn.db.handle == 0 || conn.pool_ptr == 0 || conn.slot_idx < 0 {
+        return kboot_ddd::err_infra("db_pool_conn_invalid", "pooled connection is not active");
+    }
+    if conn.db.driver[..] == "postgres" {
+        let st, pe = db_prepare(conn.db,
+            "SELECT set_config('app.org_id', ?, true), set_config('app.project_id', ?, true), set_config('app.actor_id', ?, true)");
+        if kboot_ddd::is_err(pe) { return pe; }
+        let _ = sqlite_bind_text(st, 1, scope.org_id[..]);
+        let _ = sqlite_bind_text(st, 2, scope.project_id[..]);
+        let _ = sqlite_bind_text(st, 3, scope.actor_id[..]);
+        let rc = sqlite_step(st);
+        sqlite_finalize(st);
+        if rc != SQLITE_ROW && rc != SQLITE_DONE {
+            return kboot_ddd::err_infra("db_rls_bind_failed", "failed setting PostgreSQL RLS tenant session variables");
+        }
+    }
+    conn.tenant_bound = true;
+    conn.tenant_org = scope.org_id;
+    conn.tenant_project = scope.project_id;
+    return kboot_ddd::ok_err();
+}
+
+// Cleanly scrub any uncommitted transaction and tenant session state before returning a connection to idle.
+// Returns false if scrubbing fails, signaling `db_pool_release` to evict the poisoned connection instead.
+fn db_pool_reset_session(conn: PooledConn&, full_discard: bool) -> bool {
+    if conn.db.handle == 0 || !orm_conn_active(conn.db.handle) {
+        return false;
+    }
+    if !orm_in_autocommit(conn.db.handle) {
+        let rb = db_rollback(conn.db);
+        if kboot_ddd::is_err(rb) { return false; }
+    }
+    if conn.db.driver[..] == "postgres" {
+        let sql = if full_discard {
+            "DISCARD ALL;"
+        } else {
+            "SELECT set_config('app.org_id', '', false), set_config('app.project_id', '', false), set_config('app.actor_id', '', false);"
+        };
+        let re = db_exec(conn.db, sql);
+        if kboot_ddd::is_err(re) { return false; }
+    }
+    conn.tenant_bound = false;
+    conn.tenant_org = "";
+    conn.tenant_project = "";
+    return true;
+}
+
+// Release a checked-out connection back to the pool with lease-generation fencing and mandatory session reset.
+// Stale/duplicate releases are rejected; connections failing reset are evicted/closed and never returned to idle.
+fn db_pool_release(pool: const DbPool&, conn: PooledConn&) -> bool {
+    if pool.ptr == 0 || conn.pool_ptr != pool.ptr || conn.slot_idx < 0 || conn.slot_idx >= 32 {
+        return false;
+    }
+    let ptr = pool.ptr;
+    let mu = pool_ld(ptr, 8) as! u64;
+    let cv = pool_ld(ptr, 16) as! u64;
+    let sidx = conn.slot_idx;
+
+    ffi::mutex_lock(mu);
+    if pool_ld(ptr, 0) == 0 ||
+       pool_ld(ptr, pool_slot_off(sidx, 0)) != POOL_SLOT_CHECKED_OUT ||
+       pool_ld(ptr, pool_slot_off(sidx, 8)) != conn.lease_gen {
+        if pool_ld(ptr, 0) != 0 {
+            pool_st(ptr, 72, pool_ld(ptr, 72) + 1);
+        }
+        ffi::mutex_unlock(mu);
+        return false;
+    }
+    // Transition to RESETTING under lock so no other worker can touch this slot while scrubbing.
+    pool_st(ptr, pool_slot_off(sidx, 0), POOL_SLOT_RESETTING);
+    let full_discard = pool_ld(ptr, 40) != 0;
+    ffi::mutex_unlock(mu);
+
+    let clean = db_pool_reset_session(conn, full_discard);
+
+    ffi::mutex_lock(mu);
+    if clean && pool_ld(ptr, 0) != 0 {
+        pool_st(ptr, pool_slot_off(sidx, 0), POOL_SLOT_IDLE);
+        pool_st(ptr, pool_slot_off(sidx, 24), kboot_ddd::now_ms());
+        pool_st(ptr, 56, pool_ld(ptr, 56) + 1);
+    } else {
+        // Poisoned / broken connection: evict & close immediately, never leak dirty session to idle!
+        db_close(conn.db);
+        pool_st(ptr, pool_slot_off(sidx, 0), POOL_SLOT_EMPTY);
+        pool_st(ptr, pool_slot_off(sidx, 16), 0);
+        pool_st(ptr, 64, pool_ld(ptr, 64) + 1);
+    }
+    ffi::cond_signal(cv);
+    ffi::mutex_unlock(mu);
+
+    conn.db.handle = 0;
+    conn.lease_gen = 0;
+    return clean;
+}
+
+// Scoped multi-tenant runner: acquires pooled conn -> BEGIN -> binds RLS tenant scope -> runs Body(db) ->
+// COMMIT/ROLLBACK -> guaranteed fenced release & session reset via defer.
+fn db_pool_with_tenant<Body>(pool: const DbPool&, scope: const kboot_ddd::ProjectScope&) -> kboot_ddd::DomainError {
+    let ve = kboot_ddd::project_scope_validate(scope);
+    if kboot_ddd::is_err(ve) { return ve; }
+    var pc = PooledConn { .. };
+    let ae = db_pool_acquire(pool, pc);
+    if kboot_ddd::is_err(ae) { return ae; }
+    defer { let _ = db_pool_release(pool, pc); };
+
+    let eb = db_begin(pc.db);
+    if kboot_ddd::is_err(eb) { return eb; }
+    let tb = db_pool_bind_tenant(pc, scope);
+    if kboot_ddd::is_err(tb) {
+        let _ = db_rollback(pc.db);
+        return tb;
+    }
+    let res = Body(pc.db);
+    if kboot_ddd::is_err(res) {
+        let _ = db_rollback(pc.db);
+        return res;
+    }
+    return db_commit(pc.db);
+}
+
+fn db_pool_stats(pool: const DbPool&, out: DbPoolStats&) -> bool {
+    if pool.ptr == 0 { return false; }
+    let ptr = pool.ptr;
+    let mu = pool_ld(ptr, 8) as! u64;
+    ffi::mutex_lock(mu);
+    if pool_ld(ptr, 0) == 0 {
+        ffi::mutex_unlock(mu);
+        return false;
+    }
+    let max_c = pool_ld(ptr, 24) as! i32;
+    var active: i64 = 0;
+    var idle: i64 = 0;
+    for i in max_c {
+        let st = pool_ld(ptr, pool_slot_off(i, 0));
+        if st == POOL_SLOT_CHECKED_OUT || st == POOL_SLOT_RESETTING { active += 1; }
+        else if st == POOL_SLOT_IDLE { idle += 1; }
+    }
+    out = DbPoolStats {
+        max_conns: max_c,
+        active_conns: active,
+        idle_conns: idle,
+        total_checkouts: pool_ld(ptr, 48),
+        total_resets: pool_ld(ptr, 56),
+        evicted_dirty_conns: pool_ld(ptr, 64),
+        rejected_stale_releases: pool_ld(ptr, 72),
+    };
+    ffi::mutex_unlock(mu);
+    return true;
+}
+
+fn db_pool_close(pool: DbPool&) {
+    if pool.ptr == 0 { return; }
+    let ptr = pool.ptr;
+    let mu = pool_ld(ptr, 8) as! u64;
+    let cv = pool_ld(ptr, 16) as! u64;
+    let drv = if pool.is_pg { "postgres" } else { "sqlite" };
+    ffi::mutex_lock(mu);
+    pool_st(ptr, 0, 0);
+    let max_c = pool_ld(ptr, 24) as! i32;
+    for i in max_c {
+        let h = pool_ld(ptr, pool_slot_off(i, 16)) as! u64;
+        if h != 0 {
+            var d = Db { handle: h, driver: drv };
+            db_close(d);
+            pool_st(ptr, pool_slot_off(i, 16), 0);
+            pool_st(ptr, pool_slot_off(i, 0), POOL_SLOT_EMPTY);
+        }
+    }
+    ffi::cond_broadcast(cv);
+    ffi::mutex_unlock(mu);
+    ffi::cond_free(cv);
+    ffi::mutex_free(mu);
+    ffi::free(ptr);
+    pool.ptr = 0;
+}
+
+// ---------------------------------------------------------------------------
+// Kense OS Governance Tables: Hash-Chained Audit Log, Idempotent Usage Metering,
+// Migration Checksum Verification & pgvector Formatting
+// ---------------------------------------------------------------------------
+
+fn orm_sha256_hex(data: const u8[:], out: u8[>..]&) {
+    let lut = "0123456789abcdef";
+    let digest = pg_sha256(data);
+    for i in 32 {
+        let b = digest[i];
+        out.push(lut[(b >> 4) & 0x0f]);
+        out.push(lut[b & 0x0f]);
+    }
+}
+
+fn init_governance_tables(db: const Db&) -> kboot_ddd::DomainError {
+    let e1 = db_exec(db, """
+        CREATE TABLE IF NOT EXISTS _kboot_audit_log (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            org_id TEXT NOT NULL,
+            project_id TEXT NOT NULL,
+            actor_id TEXT NOT NULL,
+            request_id TEXT NOT NULL,
+            action TEXT NOT NULL,
+            resource_type TEXT NOT NULL,
+            resource_id TEXT NOT NULL,
+            detail_json TEXT NOT NULL,
+            prev_hash TEXT NOT NULL,
+            entry_hash TEXT NOT NULL,
+            created_at_ms INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_kboot_audit_tenant ON _kboot_audit_log(org_id, project_id, seq);
+        CREATE TABLE IF NOT EXISTS _kboot_meter_receipts (
+            dedup_key TEXT PRIMARY KEY,
+            org_id TEXT NOT NULL,
+            project_id TEXT NOT NULL,
+            actor_id TEXT NOT NULL,
+            request_id TEXT NOT NULL,
+            metric TEXT NOT NULL,
+            resource_id TEXT NOT NULL,
+            generation INTEGER NOT NULL,
+            units INTEGER NOT NULL,
+            subject_version INTEGER NOT NULL,
+            payload_hash TEXT NOT NULL,
+            occurred_at_ms INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_kboot_meter_tenant ON _kboot_meter_receipts(org_id, project_id, occurred_at_ms);
+        """);
+    return e1;
+}
+
+fn audit_compute_entry_hash(prev_hash: const u8[:], org_id: const u8[:], project_id: const u8[:],
+                            actor_id: const u8[:], request_id: const u8[:], action: const u8[:],
+                            resource_type: const u8[:], resource_id: const u8[:],
+                            detail_json: const u8[:], created_at_ms: i64, out: u8[>..]&) {
+    var raw: u8[>..] = [];
+    raw.append(prev_hash); raw.push('|');
+    raw.append(org_id); raw.push('|');
+    raw.append(project_id); raw.push('|');
+    raw.append(actor_id); raw.push('|');
+    raw.append(request_id); raw.push('|');
+    raw.append(action); raw.push('|');
+    raw.append(resource_type); raw.push('|');
+    raw.append(resource_id); raw.push('|');
+    raw.append(detail_json); raw.push('|');
+    format(raw, created_at_ms);
+    orm_sha256_hex(raw[..], out);
+}
+
+// Append an immutable, tenant-scoped SHA-256 hash-chained audit record (`KAudit` compatible).
+fn audit_append_chained(db: const Db&, scope: const kboot_ddd::ProjectScope&,
+                        action: const u8[:], resource_type: const u8[:],
+                        resource_id: const u8[:], detail_json: const u8[:],
+                        hash_out: u8[>..]&) -> kboot_ddd::DomainError {
+    let ve = kboot_ddd::project_scope_validate(scope);
+    if kboot_ddd::is_err(ve) { return ve; }
+    if action.len == 0 { return kboot_ddd::err_validation("action", "audit action is required"); }
+
+    var prev_hash: u8[>..] = [];
+    let sel, es = db_prepare(db,
+        "SELECT entry_hash FROM _kboot_audit_log WHERE org_id = ? AND project_id = ? ORDER BY seq DESC LIMIT 1");
+    if kboot_ddd::is_err(es) { return es; }
+    let _ = sqlite_bind_text(sel, 1, scope.org_id[..]);
+    let _ = sqlite_bind_text(sel, 2, scope.project_id[..]);
+    if sqlite_step(sel) == SQLITE_ROW {
+        stmt_text(sel, 0, prev_hash);
+    } else {
+        prev_hash.append("0000000000000000000000000000000000000000000000000000000000000000");
+    }
+    sqlite_finalize(sel);
+
+    let now = kboot_ddd::now_ms();
+    var entry_hash: u8[>..] = [];
+    audit_compute_entry_hash(prev_hash[..], scope.org_id[..], scope.project_id[..],
+        scope.actor_id[..], scope.request_id[..], action, resource_type, resource_id,
+        detail_json, now, entry_hash);
+
+    let ins, ei = db_prepare(db, """
+        INSERT INTO _kboot_audit_log
+            (org_id, project_id, actor_id, request_id, action, resource_type, resource_id, detail_json, prev_hash, entry_hash, created_at_ms)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """);
+    if kboot_ddd::is_err(ei) { return ei; }
+    let _ = sqlite_bind_text(ins, 1, scope.org_id[..]);
+    let _ = sqlite_bind_text(ins, 2, scope.project_id[..]);
+    let _ = sqlite_bind_text(ins, 3, scope.actor_id[..]);
+    let _ = sqlite_bind_text(ins, 4, scope.request_id[..]);
+    let _ = sqlite_bind_text(ins, 5, action);
+    let _ = sqlite_bind_text(ins, 6, resource_type);
+    let _ = sqlite_bind_text(ins, 7, resource_id);
+    let _ = sqlite_bind_text(ins, 8, detail_json);
+    let _ = sqlite_bind_text(ins, 9, prev_hash[..]);
+    let _ = sqlite_bind_text(ins, 10, entry_hash[..]);
+    let _ = sqlite_bind_int(ins, 11, now);
+    let irc = sqlite_step(ins);
+    sqlite_finalize(ins);
+    if irc != SQLITE_DONE {
+        return kboot_ddd::err_infra("audit_insert_failed", "failed inserting chained audit entry");
+    }
+    hash_out.append(entry_hash[..]);
+    return kboot_ddd::ok_err();
+}
+
+// Verify integrity of the entire SHA-256 hash chain for a given (org_id, project_id).
+fn audit_verify_chain(db: const Db&, org_id: const u8[:], project_id: const u8[:]) -> bool, i64 {
+    let sel, es = db_prepare(db, """
+        SELECT actor_id, request_id, action, resource_type, resource_id, detail_json, prev_hash, entry_hash, created_at_ms
+        FROM _kboot_audit_log WHERE org_id = ? AND project_id = ? ORDER BY seq ASC
+        """);
+    if kboot_ddd::is_err(es) { return false, 0; }
+    defer sqlite_finalize(sel);
+    let _ = sqlite_bind_text(sel, 1, org_id);
+    let _ = sqlite_bind_text(sel, 2, project_id);
+
+    var expected_prev: u8[..64] = "0000000000000000000000000000000000000000000000000000000000000000";
+    var count: i64 = 0;
+    while sqlite_step(sel) == SQLITE_ROW {
+        var actor: u8[>..] = [];
+        var req_id: u8[>..] = [];
+        var action: u8[>..] = [];
+        var rtype: u8[>..] = [];
+        var rid: u8[>..] = [];
+        var detail: u8[>..] = [];
+        var prev_h: u8[>..] = [];
+        var ent_h: u8[>..] = [];
+        stmt_text(sel, 0, actor);
+        stmt_text(sel, 1, req_id);
+        stmt_text(sel, 2, action);
+        stmt_text(sel, 3, rtype);
+        stmt_text(sel, 4, rid);
+        stmt_text(sel, 5, detail);
+        stmt_text(sel, 6, prev_h);
+        stmt_text(sel, 7, ent_h);
+        let ts = sqlite_col_int(sel, 8);
+
+        if prev_h[..] != expected_prev[..] { return false, count; }
+        var recomputed: u8[>..] = [];
+        audit_compute_entry_hash(prev_h[..], org_id, project_id, actor[..], req_id[..],
+            action[..], rtype[..], rid[..], detail[..], ts, recomputed);
+        if recomputed[..] != ent_h[..] { return false, count; }
+        expected_prev = kboot_ddd::clip(ent_h[..], 64);
+        count += 1;
+    }
+    return true, count;
+}
+
+const METER_RECORDED: i32 = 1;
+const METER_DUPLICATE: i32 = 2;
+const METER_CONFLICT: i32 = -1;
+
+// Idempotently record a Kense OS usage meter receipt (`KMeter` / `MTR-02` compatible).
+// Same dedup_key + identical payload -> METER_DUPLICATE (no double charge).
+// Same dedup_key + mismatched units/resource/subject_version -> METER_CONFLICT (hard stop).
+fn meter_record_idempotent(db: const Db&, r: const kboot_ddd::MeterReceipt&) -> i32, kboot_ddd::DomainError {
+    let ve = kboot_ddd::meter_receipt_validate(r);
+    if kboot_ddd::is_err(ve) { return 0, ve; }
+
+    var dkey: u8[>..] = [];
+    kboot_ddd::meter_receipt_dedup_key(r, dkey);
+
+    var payload_raw: u8[>..] = [];
+    payload_raw.append(r.resource_id[..]); payload_raw.push('|');
+    format(payload_raw, r.units, "|", r.subject_version);
+    var phash: u8[>..] = [];
+    orm_sha256_hex(payload_raw[..], phash);
+
+    let sel, es = db_prepare(db, "SELECT payload_hash FROM _kboot_meter_receipts WHERE dedup_key = ? LIMIT 1");
+    if kboot_ddd::is_err(es) { return 0, es; }
+    let _ = sqlite_bind_text(sel, 1, dkey[..]);
+    if sqlite_step(sel) == SQLITE_ROW {
+        var existing_h: u8[>..] = [];
+        stmt_text(sel, 0, existing_h);
+        sqlite_finalize(sel);
+        if existing_h[..] == phash[..] {
+            return METER_DUPLICATE, kboot_ddd::ok_err();
+        }
+        return METER_CONFLICT, kboot_ddd::err_concurrency("meter receipt dedup_key conflict: payload mismatch");
+    }
+    sqlite_finalize(sel);
+
+    let ts = if r.occurred_at_ms > 0 { r.occurred_at_ms } else { kboot_ddd::now_ms() };
+    let ins, ei = db_prepare(db, """
+        INSERT INTO _kboot_meter_receipts
+            (dedup_key, org_id, project_id, actor_id, request_id, metric, resource_id, generation, units, subject_version, payload_hash, occurred_at_ms)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """);
+    if kboot_ddd::is_err(ei) { return 0, ei; }
+    let _ = sqlite_bind_text(ins, 1, dkey[..]);
+    let _ = sqlite_bind_text(ins, 2, r.org_id[..]);
+    let _ = sqlite_bind_text(ins, 3, r.project_id[..]);
+    let _ = sqlite_bind_text(ins, 4, r.actor_id[..]);
+    let _ = sqlite_bind_text(ins, 5, r.request_id[..]);
+    let _ = sqlite_bind_text(ins, 6, r.metric[..]);
+    let _ = sqlite_bind_text(ins, 7, r.resource_id[..]);
+    let _ = sqlite_bind_int(ins, 8, r.generation);
+    let _ = sqlite_bind_int(ins, 9, r.units);
+    let _ = sqlite_bind_int(ins, 10, r.subject_version);
+    let _ = sqlite_bind_text(ins, 11, phash[..]);
+    let _ = sqlite_bind_int(ins, 12, ts);
+    let irc = sqlite_step(ins);
+    sqlite_finalize(ins);
+    if irc != SQLITE_DONE {
+        // Handle concurrent race on PRIMARY KEY cleanly by re-checking existing payload hash
+        let sel2, es2 = db_prepare(db, "SELECT payload_hash FROM _kboot_meter_receipts WHERE dedup_key = ? LIMIT 1");
+        if !kboot_ddd::is_err(es2) {
+            let _ = sqlite_bind_text(sel2, 1, dkey[..]);
+            if sqlite_step(sel2) == SQLITE_ROW {
+                var ex2: u8[>..] = [];
+                stmt_text(sel2, 0, ex2);
+                sqlite_finalize(sel2);
+                if ex2[..] == phash[..] { return METER_DUPLICATE, kboot_ddd::ok_err(); }
+                return METER_CONFLICT, kboot_ddd::err_concurrency("meter receipt dedup_key conflict: payload mismatch");
+            }
+            sqlite_finalize(sel2);
+        }
+        return 0, kboot_ddd::err_infra("meter_insert_failed", "failed recording meter receipt");
+    }
+    return METER_RECORDED, kboot_ddd::ok_err();
+}
+
+// Format a dense embedding vector as PostgreSQL `pgvector` literal (`[0.125,-0.5,...]`) for KBase.
+fn pg_format_vector(vals: const f64[:], out: u8[>..]&) -> bool {
+    if vals.len == 0 { return false; }
+    out.push('[');
+    for i in vals.len {
+        let v = vals[i];
+        if v != v { return false; } // reject NaN
+        if i > 0 { out.push(','); }
+        format(out, v);
+    }
+    out.push(']');
+    return true;
 }

@@ -578,5 +578,69 @@ fn main() {
     let _, e_bad_pg = kboot_orm::db_open_url("postgresql://bad_url_no_db");
     assert(kboot_ddd::is_err(e_bad_pg));
 
+    // Kense OS Phase 1: DbPool with tenant RLS fencing, chained audit log, idempotent metering & pgvector
+    var pool, ep = kboot_orm::db_pool_open(kboot_orm::DbPoolConfig { url: ":memory:", max_conns: 2, acquire_timeout_ms: 500, reset_on_release: true });
+    assert(ep.is_ok());
+    var pc1 = kboot_orm::PooledConn { .. };
+    assert(kboot_orm::db_pool_acquire(pool, pc1).is_ok());
+    let saved_gen = pc1.lease_gen;
+    let saved_slot = pc1.slot_idx;
+    let scope_a = kboot_ddd::project_scope_new("orgA", "proj1", "alice", 1, "req_a1");
+    assert(kboot_orm::db_pool_bind_tenant(pc1, scope_a).is_ok());
+    assert(pc1.tenant_bound && pc1.tenant_org[..] == "orgA");
+    assert(kboot_orm::db_pool_release(pool, pc1));
+    // Stale duplicate release with old lease_gen MUST be rejected!
+    var stale_pc = kboot_orm::PooledConn { pool_ptr: pool.ptr, slot_idx: saved_slot, lease_gen: saved_gen, .. };
+    assert(!kboot_orm::db_pool_release(pool, stale_pc));
+
+    var pstats = kboot_orm::DbPoolStats { .. };
+    assert(kboot_orm::db_pool_stats(pool, pstats));
+    assert(pstats.total_checkouts == 1 && pstats.total_resets == 1 && pstats.rejected_stale_releases == 1 && pstats.idle_conns == 2);
+
+    // Scoped db_pool_with_tenant (commit + rollback + governance tables + audit chain + meter idempotency)
+    let e_tw = kboot_orm::db_pool_with_tenant(pool, scope_a) { db =>
+        kboot_orm::init_governance_tables(db)
+    };
+    assert(e_tw.is_ok());
+    var h1: u8[>..] = [];
+    var h2: u8[>..] = [];
+    let e_aud = kboot_orm::db_pool_with_tenant(pool, scope_a) { db =>
+        kboot_orm::audit_append_chained(db, scope_a, "repo.create", "repo", "r1", "{\"branch\":\"main\"}", h1)
+            .and_then() { kboot_orm::audit_append_chained(db, scope_a, "repo.release", "repo", "r1", "{\"v\":2}", h2) }
+    };
+    assert(e_aud.is_ok() && h1.len == 64 && h2.len == 64 && h1[..] != h2[..]);
+
+    var pc_chk = kboot_orm::PooledConn { .. };
+    assert(kboot_orm::db_pool_acquire(pool, pc_chk).is_ok());
+    let chain_ok, chain_cnt = kboot_orm::audit_verify_chain(pc_chk.db, "orgA", "proj1");
+    assert(chain_ok && chain_cnt == 2);
+    // Tampering with an audit row must immediately break chain verification!
+    assert(kboot_orm::db_exec(pc_chk.db, "UPDATE _kboot_audit_log SET detail_json = '{\"tampered\":true}' WHERE seq = 1").is_ok());
+    let chain_bad, _ = kboot_orm::audit_verify_chain(pc_chk.db, "orgA", "proj1");
+    assert(!chain_bad);
+
+    // Idempotent usage metering: first=RECORDED, exact dup=DUPLICATE, mutated units=CONFLICT
+    let rec1 = kboot_ddd::MeterReceipt {
+        org_id: "orgA", project_id: "proj1", actor_id: "alice", request_id: "req_m1",
+        metric: "repo.create", resource_id: "r1", generation: 1, units: 1, subject_version: 1, occurred_at_ms: 500,
+    };
+    let mr1, me1 = kboot_orm::meter_record_idempotent(pc_chk.db, rec1);
+    assert(me1.is_ok() && mr1 == kboot_orm::METER_RECORDED);
+    let mr2, me2 = kboot_orm::meter_record_idempotent(pc_chk.db, rec1);
+    assert(me2.is_ok() && mr2 == kboot_orm::METER_DUPLICATE);
+    let rec_bad = kboot_ddd::MeterReceipt {
+        org_id: "orgA", project_id: "proj1", actor_id: "alice", request_id: "req_m1",
+        metric: "repo.create", resource_id: "r1", generation: 1, units: 99, subject_version: 1, occurred_at_ms: 500,
+    };
+    let mr3, me3 = kboot_orm::meter_record_idempotent(pc_chk.db, rec_bad);
+    assert(me3.is_err() && mr3 == kboot_orm::METER_CONFLICT);
+    assert(kboot_orm::db_pool_release(pool, pc_chk));
+    kboot_orm::db_pool_close(pool);
+
+    // pgvector literal formatter for KBase
+    let vec3: f64[3] = [0.25, -0.5, 1.0];
+    var vout: u8[>..] = [];
+    assert(kboot_orm::pg_format_vector(vec3[..], vout) && find(vout, "[0.25") == 0 && vout[vout.len - 1] == ']');
+
     print("kboot_orm tests passed");
 }

@@ -1,5 +1,5 @@
 KLOCK	1
 project	kboot_orm	.	0.5.0	f1b3511fcd26d5c20d737b9114e0577cfbd1cdac2d7851c795e6cb5adc910360
-path	kboot_ddd	../kboot-ddd	0.5.0		5d0883cf6ea179fbf90cf0703f1d083715e539495c850b00a78c5e00dc8fc2a4	
+path	kboot_ddd	../kboot-ddd	0.5.0		41ef912613abd9d3c892e352e48cf0e0fab65398c3fb1cdb5106e6e99270c72a	
 edge	0	1	run	
-checksum	ab0a27132029e439ef38ad60f959d1f21c85fb8bea15515528c019d16611cb9a
+checksum	0804fb420b7f8edee0a7ca899b811b22c512a1bd5dbfb2b4959854de3446727b
