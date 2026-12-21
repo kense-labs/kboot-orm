@@ -1,5 +1,6 @@
 import std;
 import net;
+import tls;
 import kboot_orm from "..";
 import kboot_ddd;
 
@@ -968,6 +969,59 @@ fn main() {
         }
         kboot_orm::pg_async_pool_stats(pgp, act, idl, chk, srj);
         assert(act == 0 && idl == 0);
+    }
+
+    // PostgreSQL SSLRequest wire format + PG_SSL_REQUIRE fail-closed (zero downgrade) + PG_SSL_PREFER fallback
+    {
+        var ssl_req: u8[>..] = [];
+        kboot_orm::pg_build_ssl_request(ssl_req);
+        assert(ssl_req.len == 8 && ssl_req[3] == 8 && ssl_req[4] == 0x04 && ssl_req[5] == 0xD2 && ssl_req[6] == 0x16 && ssl_req[7] == 0x2F);
+
+        let lsrv = net::listen_tcp("127.0.0.1", 0);
+        assert(lsrv > 0);
+        defer net::close(lsrv);
+        let lport = net::local_port(lsrv);
+
+        // 1. Server replies 'N' -> PG_SSL_REQUIRE MUST fail-closed (no cleartext downgrade!)
+        {
+            let cfd = net::connect_tcp("127.0.0.1", lport, 1000);
+            let sfd = net::accept(lsrv, 1000);
+            assert(cfd > 0 && sfd > 0);
+            defer net::close(cfd);
+            defer net::close(sfd);
+            assert(net::write_all(sfd, "N"));
+            var ch = tls::Channel { .. };
+            var active = false;
+            assert(!kboot_orm::pg_negotiate_ssl_async(cfd, kboot_orm::PG_SSL_REQUIRE, "localhost", "", 1000, ch, active).join());
+            assert(!active);
+        }
+        // 2. Server replies 'N' -> PG_SSL_PREFER falls back cleanly to cleartext
+        {
+            let cfd = net::connect_tcp("127.0.0.1", lport, 1000);
+            let sfd = net::accept(lsrv, 1000);
+            assert(cfd > 0 && sfd > 0);
+            defer net::close(cfd);
+            defer net::close(sfd);
+            assert(net::write_all(sfd, "N"));
+            var ch = tls::Channel { .. };
+            var active = true;
+            assert(kboot_orm::pg_negotiate_ssl_async(cfd, kboot_orm::PG_SSL_PREFER, "localhost", "", 1000, ch, active).join());
+            assert(!active);
+            var rx: u8[>..] = [];
+            assert(net::read(sfd, rx, 8) == 8 && rx[..] == ssl_req[..]);
+        }
+        // 3. Server replies invalid byte 'X' -> fail-closed even under PREFER
+        {
+            let cfd = net::connect_tcp("127.0.0.1", lport, 1000);
+            let sfd = net::accept(lsrv, 1000);
+            assert(cfd > 0 && sfd > 0);
+            defer net::close(cfd);
+            defer net::close(sfd);
+            assert(net::write_all(sfd, "X"));
+            var ch = tls::Channel { .. };
+            var active = false;
+            assert(!kboot_orm::pg_negotiate_ssl_async(cfd, kboot_orm::PG_SSL_PREFER, "localhost", "", 1000, ch, active).join());
+        }
     }
 
     print("kboot_orm tests passed");

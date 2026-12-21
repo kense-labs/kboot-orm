@@ -12,7 +12,7 @@ import tasks;
 import base64;
 import json;
 import kboot_ddd;
-
+import tls;
 // ---------------------------------------------------------------------------
 // Compile-Time ORM Model Decorators
 // ---------------------------------------------------------------------------
@@ -6668,6 +6668,278 @@ async fn pg_exec_simple_async(c: PgAsyncConn&, sql: const u8[:], rows_json_out: 
     loop {
         if buf.len > 16777216 { return -1; }
         let n = await net::read_async(c.sock, buf, 16384, timeout_ms);
+        if n <= 0 { return -1; }
+        let st = pg_check_ready_inc(buf[..], scan_pos, saw_err);
+        if st < 0 { return -1; }
+        if st == 1 { break; }
+    }
+    return pg_parse_rows_json(buf[..], rows_json_out);
+}
+
+// ---------------------------------------------------------------------------
+// Enterprise PostgreSQL `SSLRequest` + Pure-K RFC 8446 TLS 1.3 Async Client
+// Formally verified by specs/tla/PgTlsHandshake.tla
+// ---------------------------------------------------------------------------
+
+const PG_SSL_DISABLE: i32 = 0;
+const PG_SSL_PREFER: i32 = 1;
+const PG_SSL_REQUIRE: i32 = 2;
+
+struct PgTlsConn {
+    sock: i64 = -1,
+    tls_active: bool = false,
+    ch: tls::Channel = tls::Channel { .. },
+}
+
+fn pg_tls_valid(c: const PgTlsConn&) -> bool {
+    return c.sock > 0;
+}
+
+fn dispose(c: PgTlsConn&) {
+    if c.sock > 0 {
+        if !c.tls_active {
+            let term: u8[5] = ['X', 0, 0, 0, 4];
+            let _ = net::write_all(c.sock, term[..]);
+        }
+        tls::reset(c.ch);
+        net::close(c.sock);
+        c.sock = -1;
+        c.tls_active = false;
+    }
+}
+
+// Encode the standard 8-byte PostgreSQL v3 SSLRequest packet (len=8, code=80877103).
+fn pg_build_ssl_request(out: u8[>..]&) {
+    out.clear();
+    out.push(0); out.push(0); out.push(0); out.push(8);
+    out.push(0x04); out.push(0xD2); out.push(0x16); out.push(0x2F);
+}
+
+async fn pg_tls_write_all_async(sock: i64, tls_active: bool, ch: tls::Channel&,
+                                data: const u8[:], timeout_ms: i32) -> bool {
+    if tls_active {
+        return await tls::send_async(sock, ch, data, timeout_ms);
+    }
+    return (await net::write_async(sock, data, timeout_ms)) == data.len;
+}
+
+async fn pg_tls_read_more_async(sock: i64, tls_active: bool, ch: tls::Channel&,
+                                buf: u8[>..]&, timeout_ms: i32) -> i64 {
+    if tls_active {
+        var chunk: u8[>..] = [];
+        if !(await tls::receive_async(sock, ch, chunk, timeout_ms)) { return -1; }
+        buf.append(chunk[..]);
+        return chunk.len;
+    }
+    return await net::read_async(sock, buf, 4096, timeout_ms);
+}
+
+// Negotiate PostgreSQL `SSLRequest` and upgrade to Pure-K RFC 8446 TLS 1.3.
+// Fail-closed under `PG_SSL_REQUIRE` (never downgrades to cleartext if server replies 'N').
+async fn pg_negotiate_ssl_async(fd: i64, ssl_mode: i32, host: const u8[:],
+                                ca_cert_der: const u8[:], timeout_ms: i32,
+                                ch_out: tls::Channel&, tls_active_out: bool&) -> bool {
+    tls_active_out = false;
+    tls::reset(ch_out);
+    if ssl_mode == PG_SSL_DISABLE { return true; }
+    if ssl_mode != PG_SSL_PREFER && ssl_mode != PG_SSL_REQUIRE { return false; }
+
+    var req: u8[>..] = [];
+    pg_build_ssl_request(req);
+    if (await net::write_async(fd, req[..], timeout_ms)) != 8 { return false; }
+
+    var rep: u8[>..] = [];
+    let n = await net::read_async(fd, rep, 1, timeout_ms);
+    if n != 1 { return false; }
+
+    if rep[0] == 'S' {
+        let ok = await tls::client_handshake_async(fd, host, ca_cert_der, ch_out, "", "", 0, timeout_ms);
+        if !ok {
+            tls::reset(ch_out);
+            return false;
+        }
+        tls_active_out = true;
+        return true;
+    }
+    if rep[0] == 'N' {
+        if ssl_mode == PG_SSL_REQUIRE { return false; }
+        return true;
+    }
+    return false;
+}
+
+// Connect to PostgreSQL 16 with optional/required TLS 1.3 (`PG_SSL_DISABLE` / `PG_SSL_PREFER` / `PG_SSL_REQUIRE`)
+// and full SCRAM-SHA-256 mutual auth. Guarantees zero socket leaks via `defer` on cancel/error.
+async fn pg_connect_tls_async(host: const u8[:], port: i32, user: const u8[:], password: const u8[:],
+                              database: const u8[:], ssl_mode: i32, ca_cert_der: const u8[:],
+                              timeout_ms: i32, allow_cleartext: bool, out_conn: PgTlsConn&) -> bool {
+    dispose(out_conn);
+    let eff_to = if timeout_ms > 0 { timeout_ms } else { 5000 };
+    let fd = await net::connect_tcp_async(host, port, eff_to);
+    if fd <= 0 { return false; }
+    var sock_owned = true;
+    defer {
+        if sock_owned {
+            tls::reset(out_conn.ch);
+            net::close(fd);
+            out_conn.sock = -1;
+            out_conn.tls_active = false;
+        }
+    };
+
+    var tls_on = false;
+    if !(await pg_negotiate_ssl_async(fd, ssl_mode, host, ca_cert_der, eff_to, out_conn.ch, tls_on)) {
+        return false;
+    }
+
+    var msg: u8[>..] = [];
+    if !pg_build_startup(user, database, msg) { return false; }
+    if !(await pg_tls_write_all_async(fd, tls_on, out_conn.ch, msg[..], eff_to)) { return false; }
+
+    var buf: u8[>..] = [];
+    var sent_pw = false;
+    var saw_auth_ok = false;
+    var scram_stage: i32 = 0;
+    var c_nonce: u8[>..] = [];
+    var client_first_bare: u8[>..] = [];
+    var expected_srv_sig: u8[>..] = [];
+    var total_bytes: i64 = 0;
+    var total_frames: i64 = 0;
+    let deadline_ns = clock_ns() + (eff_to as i64) * 1000000;
+
+    loop {
+        if clock_ns() > deadline_ns || total_bytes > 1048576 || buf.len > 1048576 { return false; }
+        let n = await pg_tls_read_more_async(fd, tls_on, out_conn.ch, buf, eff_to);
+        if n <= 0 { return false; }
+        total_bytes += n;
+
+        var pos: i64 = 0;
+        var saw_unsupported_auth = false;
+        var need_cleartext = false;
+        var need_scram_init = false;
+        var server_first: u8[>..] = [];
+        var saw_error = false;
+        var saw_ready = false;
+        while pos + 5 <= buf.len {
+            let tag = buf[pos];
+            let flen = pg_read_be32(buf, pos + 1);
+            if flen < 4 || flen > 1048576 { return false; }
+            if flen > buf.len - pos - 1 { break; }
+            total_frames += 1;
+            if total_frames > 1024 { return false; }
+            if tag == 'E' { saw_error = true; }
+            if tag == 'Z' { saw_ready = true; }
+            if tag == 'R' {
+                if flen < 8 { return false; }
+                let auth_code = pg_read_be32(buf, pos + 5);
+                let payload = buf[pos + 9..pos + 1 + flen];
+                if auth_code == 0 {
+                    if scram_stage == 1 || scram_stage == 2 || need_cleartext || need_scram_init || (!allow_cleartext && scram_stage != 3) {
+                        saw_unsupported_auth = true;
+                    } else {
+                        saw_auth_ok = true;
+                    }
+                } else if auth_code == 3 {
+                    if allow_cleartext && scram_stage == 0 && !sent_pw && !need_scram_init {
+                        need_cleartext = true;
+                    } else {
+                        saw_unsupported_auth = true;
+                    }
+                } else if auth_code == 10 {
+                    if scram_stage == 0 && !sent_pw && !need_cleartext && pg_has_sasl_mech(payload, "SCRAM-SHA-256") {
+                        need_scram_init = true;
+                    } else {
+                        saw_unsupported_auth = true;
+                    }
+                } else if auth_code == 11 {
+                    if scram_stage == 1 && payload.len > 0 && server_first.len == 0 {
+                        server_first.append(payload);
+                    } else {
+                        saw_unsupported_auth = true;
+                    }
+                } else if auth_code == 12 {
+                    if scram_stage == 2 && payload.len > 0 {
+                        var srv_v: u8[>..] = [];
+                        if pg_scram_attr(payload, 'v', srv_v) && pg_ct_eq(srv_v[..], expected_srv_sig[..]) {
+                            scram_stage = 3;
+                        } else {
+                            saw_unsupported_auth = true;
+                        }
+                    } else {
+                        saw_unsupported_auth = true;
+                    }
+                } else {
+                    saw_unsupported_auth = true;
+                }
+            }
+            pos += 1 + flen;
+        }
+        if pos > 0 {
+            let rem = buf.len - pos;
+            for i in rem { buf[i] = buf[pos + i]; }
+            buf.resize(rem);
+        }
+        if saw_unsupported_auth || saw_error { return false; }
+        if need_cleartext {
+            if pg_has_nul(password) { return false; }
+            var pw: u8[>..] = [];
+            pg_build_password(password, pw);
+            if !(await pg_tls_write_all_async(fd, tls_on, out_conn.ch, pw[..], eff_to)) { return false; }
+            sent_pw = true;
+            continue;
+        }
+        if need_scram_init {
+            var rnd: u8[18] = [0; 18];
+            if !random_bytes(rnd[..]) { return false; }
+            c_nonce.clear();
+            base64::encode(c_nonce, rnd[..]);
+            client_first_bare.clear();
+            format(client_first_bare, "n=,r=", c_nonce[..]);
+            var cf_msg: u8[>..] = [];
+            format(cf_msg, "n,,", client_first_bare[..]);
+            var wire: u8[>..] = [];
+            pg_build_sasl_initial("SCRAM-SHA-256", cf_msg[..], wire);
+            if !(await pg_tls_write_all_async(fd, tls_on, out_conn.ch, wire[..], eff_to)) { return false; }
+            scram_stage = 1;
+            continue;
+        }
+        if server_first.len > 0 && scram_stage == 1 {
+            var cf_final: u8[>..] = [];
+            if !pg_scram_compute_final(password, c_nonce[..], client_first_bare[..], server_first[..],
+                                       cf_final, expected_srv_sig) {
+                return false;
+            }
+            var wire: u8[>..] = [];
+            pg_build_sasl_response(cf_final[..], wire);
+            if !(await pg_tls_write_all_async(fd, tls_on, out_conn.ch, wire[..], eff_to)) { return false; }
+            scram_stage = 2;
+            continue;
+        }
+        if saw_ready {
+            if !saw_auth_ok || scram_stage == 1 || scram_stage == 2 || (!allow_cleartext && scram_stage != 3) {
+                return false;
+            }
+            sock_owned = false;
+            out_conn.sock = fd;
+            out_conn.tls_active = tls_on;
+            return true;
+        }
+    }
+    return false;
+}
+
+async fn pg_tls_exec_simple_async(c: PgTlsConn&, sql: const u8[:], rows_json_out: u8[>..]&, timeout_ms: i32 = 5000) -> i64 {
+    if c.sock <= 0 || pg_has_nul(sql) { return -1; }
+    var msg: u8[>..] = [];
+    pg_build_query(sql, msg);
+    if !(await pg_tls_write_all_async(c.sock, c.tls_active, c.ch, msg[..], timeout_ms)) { return -1; }
+    rows_json_out.clear();
+    var buf: u8[>..] = [];
+    var scan_pos: i64 = 0;
+    var saw_err = false;
+    loop {
+        if buf.len > 16777216 { return -1; }
+        let n = await pg_tls_read_more_async(c.sock, c.tls_active, c.ch, buf, timeout_ms);
         if n <= 0 { return -1; }
         let st = pg_check_ready_inc(buf[..], scan_pos, saw_err);
         if st < 0 { return -1; }
