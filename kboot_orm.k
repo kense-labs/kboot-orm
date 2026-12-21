@@ -6947,3 +6947,196 @@ async fn pg_tls_exec_simple_async(c: PgTlsConn&, sql: const u8[:], rows_json_out
     }
     return pg_parse_rows_json(buf[..], rows_json_out);
 }
+
+// ---------------------------------------------------------------------------
+// Async Parameterized PostgreSQL v3 Extended Query (`$1, $2, ...`) &
+// Cancel-Safe Async Transaction Guard (`PgAsyncTxGuard`)
+// Formally verified by specs/tla/PgAsyncTxGuard.tla
+// ---------------------------------------------------------------------------
+
+// Append one text parameter (`[u32_be len][bytes]`) to a packed extended-query parameter buffer.
+// Supports arbitrary parameter lengths (no 255B cap) and passes cleanly into `async fn` as `const u8[:]`.
+fn pg_params_push(packed: u8[>..]&, val: const u8[:]) {
+    pg_be32(packed, val.len);
+    packed.append(val);
+}
+
+// Build a pipelined PostgreSQL v3 Extended Query (`Parse`+`Bind`+`Describe`+`Execute`+`Sync`) from packed params.
+fn pg_build_extended_packed(sql: const u8[:], packed_params: const u8[:], out: u8[>..]&) -> bool {
+    if pg_has_nul(sql) { return false; }
+    // Count and validate length-prefixed parameters first
+    var pos: i64 = 0;
+    var nparams: i64 = 0;
+    while pos < packed_params.len {
+        if pos + 4 > packed_params.len { return false; }
+        let plen = ((packed_params[pos] as i64) << 24) |
+                   ((packed_params[pos + 1] as i64) << 16) |
+                   ((packed_params[pos + 2] as i64) << 8) |
+                   packed_params[pos + 3];
+        pos += 4;
+        if plen < 0 || pos + plen > packed_params.len { return false; }
+        pos += plen;
+        nparams += 1;
+        if nparams > 32767 { return false; }
+    }
+    out.push('P');
+    pg_be32(out, 4 + 1 + sql.len + 1 + 2);
+    out.push(0);
+    out.append(sql);
+    out.push(0);
+    pg_be16(out, 0);
+
+    var bind_body: u8[>..] = [];
+    bind_body.push(0);
+    bind_body.push(0);
+    pg_be16(bind_body, 0);
+    pg_be16(bind_body, nparams);
+    bind_body.append(packed_params);
+    pg_be16(bind_body, 0);
+    out.push('B');
+    pg_be32(out, 4 + bind_body.len);
+    out.append(bind_body[..]);
+
+    out.push('D');
+    pg_be32(out, 4 + 2);
+    out.push('P');
+    out.push(0);
+
+    out.push('E');
+    pg_be32(out, 4 + 1 + 4);
+    out.push(0);
+    pg_be32(out, 0);
+
+    out.push('S');
+    pg_be32(out, 4);
+    return true;
+}
+
+async fn pg_exec_params_async(c: PgAsyncConn&, sql: const u8[:],
+                              packed_params: const u8[:], rows_json_out: u8[>..]&,
+                              timeout_ms: i32 = 5000) -> i64 {
+    if c.sock <= 0 { return -1; }
+    var wire: u8[>..] = [];
+    if !pg_build_extended_packed(sql, packed_params, wire) { return -1; }
+    if (await net::write_async(c.sock, wire[..], timeout_ms)) != wire.len { return -1; }
+    rows_json_out.clear();
+    var buf: u8[>..] = [];
+    var scan_pos: i64 = 0;
+    var saw_err = false;
+    loop {
+        if buf.len > 16777216 { return -1; }
+        let n = await net::read_async(c.sock, buf, 16384, timeout_ms);
+        if n <= 0 { return -1; }
+        let st = pg_check_ready_inc(buf[..], scan_pos, saw_err);
+        if st < 0 { return -1; }
+        if st == 1 { break; }
+    }
+    return pg_parse_rows_json(buf[..], rows_json_out);
+}
+
+async fn pg_tls_exec_params_async(c: PgTlsConn&, sql: const u8[:],
+                                  packed_params: const u8[:], rows_json_out: u8[>..]&,
+                                  timeout_ms: i32 = 5000) -> i64 {
+    if c.sock <= 0 { return -1; }
+    var wire: u8[>..] = [];
+    if !pg_build_extended_packed(sql, packed_params, wire) { return -1; }
+    if !(await pg_tls_write_all_async(c.sock, c.tls_active, c.ch, wire[..], timeout_ms)) { return -1; }
+    rows_json_out.clear();
+    var buf: u8[>..] = [];
+    var scan_pos: i64 = 0;
+    var saw_err = false;
+    loop {
+        if buf.len > 16777216 { return -1; }
+        let n = await pg_tls_read_more_async(c.sock, c.tls_active, c.ch, buf, timeout_ms);
+        if n <= 0 { return -1; }
+        let st = pg_check_ready_inc(buf[..], scan_pos, saw_err);
+        if st < 0 { return -1; }
+        if st == 1 { break; }
+    }
+    return pg_parse_rows_json(buf[..], rows_json_out);
+}
+
+struct PgAsyncTxGuard {
+    sock: i64 = -1,
+    active: bool = false,
+    committed: bool = false,
+    rolled_back: bool = false,
+    dirty_socket: bool = false,
+    timeout_ms: i32 = 5000,
+}
+
+fn pg_async_tx_active(tx: const PgAsyncTxGuard&) -> bool {
+    return tx.active && !tx.committed && !tx.rolled_back && tx.sock > 0;
+}
+
+fn pg_async_tx_is_dirty(tx: const PgAsyncTxGuard&) -> bool {
+    return tx.dirty_socket;
+}
+
+async fn pg_async_tx_begin(c: PgAsyncConn&, timeout_ms: i32 = 5000) -> PgAsyncTxGuard {
+    if c.sock <= 0 { return PgAsyncTxGuard { .. }; }
+    var out: u8[>..] = [];
+    if (await pg_exec_simple_async(c, "BEGIN", out, timeout_ms)) < 0 {
+        return PgAsyncTxGuard { .. };
+    }
+    return PgAsyncTxGuard {
+        sock: c.sock,
+        active: true,
+        committed: false,
+        rolled_back: false,
+        dirty_socket: false,
+        timeout_ms: timeout_ms,
+    };
+}
+
+async fn pg_async_tx_commit(tx: PgAsyncTxGuard&) -> bool {
+    if !tx.active || tx.committed || tx.rolled_back || tx.sock <= 0 { return false; }
+    tx.active = false;
+    var conn = PgAsyncConn { sock: tx.sock };
+    var out: u8[>..] = [];
+    let rc = await pg_exec_simple_async(conn, "COMMIT", out, tx.timeout_ms);
+    if rc >= 0 {
+        tx.committed = true;
+        return true;
+    }
+    // Commit failed: attempt immediate rollback so connection does not stay in aborted tx state.
+    tx.rolled_back = true;
+    var rb_out: u8[>..] = [];
+    if (await pg_exec_simple_async(conn, "ROLLBACK", rb_out, tx.timeout_ms)) < 0 {
+        tx.dirty_socket = true;
+    }
+    return false;
+}
+
+async fn pg_async_tx_rollback(tx: PgAsyncTxGuard&) -> bool {
+    if !tx.active || tx.committed || tx.rolled_back || tx.sock <= 0 { return false; }
+    tx.active = false;
+    tx.rolled_back = true;
+    var conn = PgAsyncConn { sock: tx.sock };
+    var out: u8[>..] = [];
+    if (await pg_exec_simple_async(conn, "ROLLBACK", out, tx.timeout_ms)) < 0 {
+        tx.dirty_socket = true;
+        return false;
+    }
+    return true;
+}
+
+// Cancel-safe RAII unwind: rolls back uncommitted transaction on scope exit or mid-await cancel,
+// marking `dirty_socket` if the peer fails to confirm ROLLBACK so pooled sockets are evicted.
+fn dispose(tx: PgAsyncTxGuard&) {
+    if tx.active && !tx.committed && !tx.rolled_back && tx.sock > 0 {
+        tx.active = false;
+        tx.rolled_back = true;
+        var out: u8[>..] = [];
+        if pg_exec_simple(tx.sock, "ROLLBACK", out) < 0 {
+            tx.dirty_socket = true;
+        }
+    }
+}
+
+// Propagate dirty rollback state to a `PgAsyncLease` before returning it to `PgAsyncPool`.
+fn pg_async_lease_apply_tx(lease: PgAsyncLease&, tx: const PgAsyncTxGuard&) {
+    if tx.dirty_socket || tx.active {
+        lease.broken = true;
+    }
+}

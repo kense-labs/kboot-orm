@@ -1024,5 +1024,100 @@ fn main() {
         }
     }
 
+    // Async Parameterized Extended Query (`pg_exec_params_async`) & Cancel-Safe `PgAsyncTxGuard`
+    {
+        let lsrv = net::listen_tcp("127.0.0.1", 0);
+        assert(lsrv > 0);
+        defer net::close(lsrv);
+        let lport = net::local_port(lsrv);
+
+        // ReadyForQuery('Z', len=5, status='I') wire packet
+        let rfq: u8[6] = ['Z', 0, 0, 0, 5, 'I'];
+
+        // 1. Parameterized extended query sends Parse('P') + Bind('B') + Describe('D') + Execute('E') + Sync('S')
+        {
+            let cfd = net::connect_tcp("127.0.0.1", lport, 1000);
+            let sfd = net::accept(lsrv, 1000);
+            assert(cfd > 0 && sfd > 0);
+            defer net::close(cfd);
+            defer net::close(sfd);
+            assert(net::write_all(sfd, rfq[..]));
+            var conn = kboot_orm::PgAsyncConn { sock: cfd };
+            var params: u8[>..] = [];
+            kboot_orm::pg_params_push(params, "ord_1' OR '1'='1");
+            kboot_orm::pg_params_push(params, "4200");
+            var rows: u8[>..] = [];
+            let rc = kboot_orm::pg_exec_params_async(conn, "SELECT id FROM orders WHERE id=$1 AND cents=$2", params[..], rows, 1000).join();
+            assert(rc == 0 && rows[..] == "[]");
+            var rx: u8[>..] = [];
+            let n = net::read(sfd, rx, 512);
+            assert(n > 0 && rx[0] == 'P' && find(rx[..], "ord_1' OR '1'='1") >= 0);
+        }
+
+        // 2. PgAsyncTxGuard normal commit + double-commit rejection
+        {
+            let cfd = net::connect_tcp("127.0.0.1", lport, 1000);
+            let sfd = net::accept(lsrv, 1000);
+            assert(cfd > 0 && sfd > 0);
+            defer net::close(cfd);
+            defer net::close(sfd);
+            // Queue ReadyForQuery per round-trip (avoids TCP coalescing across BEGIN and COMMIT)
+            assert(net::write_all(sfd, rfq[..]));
+            var conn = kboot_orm::PgAsyncConn { sock: cfd };
+            using var tx = kboot_orm::pg_async_tx_begin(conn, 1000).join();
+            assert(kboot_orm::pg_async_tx_active(tx));
+            assert(net::write_all(sfd, rfq[..]));
+            assert(kboot_orm::pg_async_tx_commit(tx).join());
+            assert(!kboot_orm::pg_async_tx_active(tx));
+            assert(!kboot_orm::pg_async_tx_commit(tx).join());
+            assert(!kboot_orm::pg_async_tx_rollback(tx).join());
+            assert(!kboot_orm::pg_async_tx_is_dirty(tx));
+        }
+
+        // 3. PgAsyncTxGuard auto-rollback on scope exit (`dispose()`)
+        {
+            let cfd = net::connect_tcp("127.0.0.1", lport, 1000);
+            let sfd = net::accept(lsrv, 1000);
+            assert(cfd > 0 && sfd > 0);
+            defer net::close(cfd);
+            defer net::close(sfd);
+            assert(net::write_all(sfd, rfq[..])); // for BEGIN
+            var conn = kboot_orm::PgAsyncConn { sock: cfd };
+            {
+                using var tx = kboot_orm::pg_async_tx_begin(conn, 1000).join();
+                assert(kboot_orm::pg_async_tx_active(tx));
+                assert(net::write_all(sfd, rfq[..])); // for auto ROLLBACK on dispose
+            }
+            var rx: u8[>..] = [];
+            let n = net::read(sfd, rx, 256);
+            assert(n > 0 && find(rx[..], "BEGIN") >= 0 && find(rx[..], "ROLLBACK") >= 0);
+        }
+
+        // 4. Dirty rollback (peer closed before ROLLBACK) marks dirty_socket & evicts pool lease
+        {
+            let cfd = net::connect_tcp("127.0.0.1", lport, 1000);
+            let sfd = net::accept(lsrv, 1000);
+            assert(cfd > 0 && sfd > 0);
+            assert(net::write_all(sfd, rfq[..])); // BEGIN succeeds
+            using var pgp = kboot_orm::pg_async_pool_open("127.0.0.1", lport, "u", "p", "d", 2, true);
+            assert(kboot_orm::pg_async_pool_add_idle_sock(pgp, cfd));
+            {
+                using var lease = kboot_orm::pg_async_pool_acquire(pgp, 1000).join();
+                assert(lease.active);
+                var tx = kboot_orm::pg_async_tx_begin(lease.conn, 1000).join();
+                assert(kboot_orm::pg_async_tx_active(tx));
+                net::close(sfd); // simulate mid-tx network drop before rollback
+                assert(!kboot_orm::pg_async_tx_rollback(tx).join());
+                assert(kboot_orm::pg_async_tx_is_dirty(tx));
+                kboot_orm::pg_async_lease_apply_tx(lease, tx);
+                assert(lease.broken);
+            }
+            // Pool must have evicted the dirty socket (idle == 0, active == 0)
+            var act: i64 = 0; var idl: i64 = 0; var chk: i64 = 0; var srj: i64 = 0;
+            kboot_orm::pg_async_pool_stats(pgp, act, idl, chk, srj);
+            assert(act == 0 && idl == 0 && chk == 1);
+        }
+    }
+
     print("kboot_orm tests passed");
 }
