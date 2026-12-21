@@ -1039,7 +1039,6 @@ fn main() {
             let cfd = net::connect_tcp("127.0.0.1", lport, 1000);
             let sfd = net::accept(lsrv, 1000);
             assert(cfd > 0 && sfd > 0);
-            defer net::close(cfd);
             defer net::close(sfd);
             assert(net::write_all(sfd, rfq[..]));
             var conn = kboot_orm::PgAsyncConn { sock: cfd };
@@ -1049,9 +1048,10 @@ fn main() {
             var rows: u8[>..] = [];
             let rc = kboot_orm::pg_exec_params_async(conn, "SELECT id FROM orders WHERE id=$1 AND cents=$2", params[..], rows, 1000).join();
             assert(rc == 0 && rows[..] == "[]");
+            net::close(cfd);
             var rx: u8[>..] = [];
-            let n = net::read(sfd, rx, 512);
-            assert(n > 0 && rx[0] == 'P' && find(rx[..], "ord_1' OR '1'='1") >= 0);
+            while net::read(sfd, rx, 512) > 0 {}
+            assert(rx.len > 0 && rx[0] == 'P' && find(rx[..], "ord_1' OR '1'='1") >= 0);
         }
 
         // 2. PgAsyncTxGuard normal commit + double-commit rejection
@@ -1079,7 +1079,6 @@ fn main() {
             let cfd = net::connect_tcp("127.0.0.1", lport, 1000);
             let sfd = net::accept(lsrv, 1000);
             assert(cfd > 0 && sfd > 0);
-            defer net::close(cfd);
             defer net::close(sfd);
             assert(net::write_all(sfd, rfq[..])); // for BEGIN
             var conn = kboot_orm::PgAsyncConn { sock: cfd };
@@ -1088,9 +1087,10 @@ fn main() {
                 assert(kboot_orm::pg_async_tx_active(tx));
                 assert(net::write_all(sfd, rfq[..])); // for auto ROLLBACK on dispose
             }
+            net::close(cfd);
             var rx: u8[>..] = [];
-            let n = net::read(sfd, rx, 256);
-            assert(n > 0 && find(rx[..], "BEGIN") >= 0 && find(rx[..], "ROLLBACK") >= 0);
+            while net::read(sfd, rx, 256) > 0 {}
+            assert(rx.len > 0 && find(rx[..], "BEGIN") >= 0 && find(rx[..], "ROLLBACK") >= 0);
         }
 
         // 4. Dirty rollback (peer closed before ROLLBACK) marks dirty_socket & evicts pool lease
