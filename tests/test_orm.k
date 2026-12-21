@@ -851,5 +851,19 @@ fn main() {
         assert(st_after.active_conns == 0);
     }
 
+    // DistributedLockGuard (`using var lk = lock_acquire_guard(...)`) auto-release verification
+    {
+        using var ldb = kboot_orm::db_open_using(":memory:");
+        assert(ldb.handle != 0 && kboot_orm::init_framework_tables(ldb).is_ok() && kboot_orm::init_cache_and_lock_tables(ldb).is_ok());
+        {
+            using var lk1 = kboot_orm::lock_acquire_guard(ldb, "res:guard", 5000, 1000);
+            assert(lk1.active && lk1.err.is_ok());
+            using var lk_busy = kboot_orm::lock_acquire_guard(ldb, "res:guard", 5000, 1100);
+            assert(!lk_busy.active);
+        }
+        using var lk2 = kboot_orm::lock_acquire_guard(ldb, "res:guard", 5000, 1200);
+        assert(lk2.active && lk2.lock.lease_epoch == 2);
+    }
+
     print("kboot_orm tests passed");
 }

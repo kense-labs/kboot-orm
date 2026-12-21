@@ -1229,12 +1229,13 @@ fn db_rollback(db: const Db&) -> kboot_ddd::DomainError {
 }
 
 // Enterprise SQL identifier validator (strict [A-Za-z_][A-Za-z0-9_]*, blocks SQL injection in DDL/Savepoints).
-fn is_safe_sql_ident(name: const u8[:]) -> bool {
-    if name.len == 0 || name.len > 63 { return false; }
+checkfree fn is_safe_sql_ident(name: const u8[:]) -> bool {
+    guard name.len > 0 && name.len <= 63 else { return false; }
     let c0 = name[0];
     let ok0 = (c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_';
-    if !ok0 { return false; }
-    for c in name {
+    guard ok0 else { return false; }
+    for i in 0..name.len {
+        let c = name[i];
         let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
         if !ok { return false; }
     }
@@ -1496,13 +1497,13 @@ fn qb_order_by(qb: QueryBuilder&, col: const u8[:], desc: bool) {
 fn qb_limit(qb: QueryBuilder&, n: i64) { qb.limit_val = n; }
 fn qb_offset(qb: QueryBuilder&, n: i64) { qb.offset_val = n; }
 
-fn is_safe_sql_op(op: const u8[:]) -> bool {
+checkfree fn is_safe_sql_op(op: const u8[:]) -> bool {
     return op == "=" || op == "!=" || op == "<>" ||
            op == "<" || op == "<=" || op == ">" || op == ">=" ||
            op == "LIKE" || op == "NOT LIKE";
 }
 
-fn is_safe_sql_alias(alias: const u8[:]) -> bool {
+checkfree fn is_safe_sql_alias(alias: const u8[:]) -> bool {
     if alias.len >= 3 && alias[0] == '"' && alias[alias.len - 1] == '"' {
         return is_safe_sql_ident(alias[1..alias.len - 1]);
     }
@@ -4314,6 +4315,28 @@ fn lock_renew(db: const Db&, lock: DistributedLock&, ttl_ms: i64, now_ms: i64) -
 // so subsequent acquisitions strictly advance the Kleppmann fencing epoch (`epoch + 1`).
 fn lock_release(db: const Db&, lock: const DistributedLock&) -> bool, kboot_ddd::DomainError {
     return sqlite_lock_release_fast(db.handle, lock.name[..], lock.owner_token[..], lock.lease_epoch) != 0, kboot_ddd::ok_err();
+}
+
+// RAII guard for fenced distributed locks (`using var lk = kboot_orm::lock_acquire_guard(...)`).
+// Automatically releases `(owner_token, lease_epoch)` on scope exit, early return, or async cancel.
+struct DistributedLockGuard {
+    db: Db = Db { .. },
+    lock: DistributedLock = DistributedLock { .. },
+    active: bool = false,
+    err: kboot_ddd::DomainError = kboot_ddd::DomainError { .. },
+}
+
+fn lock_acquire_guard(db: Db, name: const u8[:], ttl_ms: i64, now_ms: i64) -> DistributedLockGuard {
+    var lk = DistributedLock { .. };
+    let acquired, err = lock_acquire(db, name, ttl_ms, now_ms, lk);
+    return DistributedLockGuard { db: db, lock: lk, active: acquired && err.is_ok(), err: err };
+}
+
+fn dispose(g: DistributedLockGuard&) {
+    if g.active && g.db.handle != 0 {
+        let _, _ = lock_release(g.db, g.lock);
+        g.active = false;
+    }
 }
 
 // Verify whether a holder still owns an active, unexpired lease at `now_ms`.
