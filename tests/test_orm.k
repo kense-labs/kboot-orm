@@ -47,6 +47,22 @@ struct WorkspaceModel {
     version: i64 = 1,
 }
 
+struct OrderSummaryDto {
+    customer_email: u8[..127] = "",
+    total_cents: i64 = 0,
+    order_count: i64 = 0,
+}
+
+@kboot_orm::Table("batch_items")
+struct BatchItem {
+    @kboot_orm::PrimaryKey @kboot_orm::Column("id", "TEXT", false)
+    id: u8[..63] = "",
+    @kboot_orm::Column("email", "TEXT", false)
+    email: u8[..127] = "",
+    @kboot_orm::Column("cents", "INTEGER", false)
+    cents: i64 = 0,
+}
+
 fn main() {
     // 1. Compile-time DDL generation from @Table / @Column / @PrimaryKey
     var ddl: u8[>..] = [];
@@ -863,6 +879,95 @@ fn main() {
         }
         using var lk2 = kboot_orm::lock_acquire_guard(ldb, "res:guard", 5000, 1200);
         assert(lk2.active && lk2.lock.lease_epoch == 2);
+    }
+
+    // Compile-time `insert_batch<T>` + `query_as<T>` + `query_one_as<T>` (zero reflection!)
+    {
+        using var qdb = kboot_orm::db_open_using(":memory:");
+        assert(qdb.handle != 0);
+        var ddl: u8[>..] = [];
+        kboot_orm::create_table_sql<BatchItem>(ddl);
+        assert(kboot_orm::db_exec(qdb, ddl[..]).is_ok());
+
+        let batch: BatchItem[3] = [
+            BatchItem { id: "b1", email: "alice@k.dev", cents: 1200 },
+            BatchItem { id: "b2", email: "alice@k.dev", cents: 800 },
+            BatchItem { id: "b3", email: "bob@k.dev", cents: 500 },
+        ];
+        let ins_n, ins_err = kboot_orm::insert_batch<BatchItem>(qdb, batch[..]);
+        assert(ins_err.is_ok() && ins_n == 3);
+
+        // Duplicate PK batch MUST roll back atomically!
+        let bad_batch: BatchItem[2] = [
+            BatchItem { id: "b4", email: "ok@k.dev", cents: 100 },
+            BatchItem { id: "b1", email: "dup@k.dev", cents: 100 },
+        ];
+        let _, dup_err = kboot_orm::insert_batch<BatchItem>(qdb, bad_batch[..]);
+        assert(dup_err.is_err());
+
+        var sums: OrderSummaryDto[>..<] = [];
+        let nrows, qerr = kboot_orm::query_as<OrderSummaryDto>(
+            qdb,
+            "SELECT email AS customer_email, SUM(cents) AS total_cents, COUNT(*) AS order_count FROM batch_items GROUP BY email ORDER BY total_cents DESC",
+            sums
+        );
+        assert(qerr.is_ok() && nrows == 2 && sums.len == 2);
+        assert(sums[0].customer_email[..] == "alice@k.dev" && sums[0].total_cents == 2000 && sums[0].order_count == 2);
+        assert(sums[1].customer_email[..] == "bob@k.dev" && sums[1].total_cents == 500 && sums[1].order_count == 1);
+
+        var single = OrderSummaryDto { .. };
+        let found_one, q1err = kboot_orm::query_one_as_p1<OrderSummaryDto>(
+            qdb,
+            "SELECT email AS customer_email, SUM(cents) AS total_cents, COUNT(*) AS order_count FROM batch_items WHERE email = ? GROUP BY email",
+            "alice@k.dev",
+            single
+        );
+        assert(q1err.is_ok() && found_one && single.total_cents == 2000);
+    }
+
+    // Cancel-safe, generation-fenced Async PostgreSQL Connection Pool (`PgAsyncPool` + `using var`)
+    {
+        let srv = net::listen_tcp("127.0.0.1", 0);
+        assert(srv > 0);
+        defer net::close(srv);
+        let p = net::local_port(srv);
+        let c1 = net::connect_tcp("127.0.0.1", p, 1000);
+        let s1 = net::accept(srv, 1000);
+        assert(c1 > 0 && s1 > 0);
+        defer net::close(s1);
+
+        using var pgp = kboot_orm::pg_async_pool_open("127.0.0.1", 1, "u", "p", "d", 1, true);
+        assert(pgp.ptr != 0 && kboot_orm::pg_async_pool_add_idle_sock(pgp, c1));
+
+        var act: i64 = 0; var idl: i64 = 0; var chk: i64 = 0; var srj: i64 = 0;
+        kboot_orm::pg_async_pool_stats(pgp, act, idl, chk, srj);
+        assert(act == 0 && idl == 1);
+
+        var stale_copy = kboot_orm::PgAsyncLease { .. };
+        {
+            using var l1 = kboot_orm::pg_async_pool_acquire(pgp, 200).join();
+            assert(l1.active && l1.conn.sock == c1 && l1.lease_gen == 1);
+            stale_copy = l1;
+            // Pool at capacity (max_conns=1): second acquire times out cleanly!
+            using var l_to = kboot_orm::pg_async_pool_acquire(pgp, 15).join();
+            assert(!l_to.active);
+        }
+        // `using var l1` disposed -> slot returned to IDLE!
+        kboot_orm::pg_async_pool_stats(pgp, act, idl, chk, srj);
+        assert(act == 0 && idl == 1 && chk == 1);
+
+        // Second checkout gets generation 2; stale copy (gen 1) MUST be rejected!
+        {
+            using var l2 = kboot_orm::pg_async_pool_acquire(pgp, 200).join();
+            assert(l2.active && l2.lease_gen == 2);
+            assert(!kboot_orm::pg_async_lease_release(stale_copy));
+            kboot_orm::pg_async_pool_stats(pgp, act, idl, chk, srj);
+            assert(act == 1 && srj == 1);
+            // Marking broken evicts socket on dispose
+            l2.broken = true;
+        }
+        kboot_orm::pg_async_pool_stats(pgp, act, idl, chk, srj);
+        assert(act == 0 && idl == 0);
     }
 
     print("kboot_orm tests passed");

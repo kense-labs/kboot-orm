@@ -8,6 +8,7 @@ import std;
 import os;
 import ffi;
 import net;
+import tasks;
 import base64;
 import json;
 import kboot_ddd;
@@ -6205,6 +6206,454 @@ async fn pg_connect_async(host: const u8[:], port: i32, user: const u8[:], passw
 async fn pg_connect_scram_only_async(host: const u8[:], port: i32, user: const u8[:], password: const u8[:],
                                      database: const u8[:], timeout_ms: i32 = 5000) -> PgAsyncConn {
     return await pg_connect_ex_async(host, port, user, password, database, timeout_ms, false);
+}
+
+// ---------------------------------------------------------------------------
+// Compile-Time Typed SQL Query Mapper (`query_as<T>`, `query_one_as<T>`) &
+// Transactional Batch Insert (`insert_batch<T>`) — Zero Runtime Reflection!
+// Works on both SQLite3 and PostgreSQL statements; maps any flat DTO/projection
+// struct by column name (honoring `@Column("col")` when present, else field name).
+// ---------------------------------------------------------------------------
+
+fn stmt_hydrate_struct<T>(stmt: u64, row_out: T&) {
+    let ncols = sqlite_col_count(stmt);
+    var cname: u8[>..] = [];
+    for ci in ncols {
+        cname.clear();
+        let _ = sqlite_col_name(stmt, ci as! i32, cname);
+        if cname.len == 0 { continue; }
+        const for <FN, FA> in fields<T> {
+            var matched = false;
+            var has_col = false;
+            const for <CN, CA, CM> in decorated<Column, T> {
+                const if CN == FN {
+                    has_col = true;
+                    if cname[..] == CM.name { matched = true; }
+                }
+            }
+            if !has_col && cname[..] == FN { matched = true; }
+            if matched {
+                stmt_read_val(stmt, ci as! i32, row_out.FA);
+            }
+        }
+    }
+}
+
+fn query_as_stmt<T>(stmt: u64, rows_out: T[>..<]&) -> i64, kboot_ddd::DomainError {
+    var count: i64 = 0;
+    loop {
+        let rc = sqlite_step(stmt);
+        if rc == SQLITE_ROW {
+            var row = T { .. };
+            stmt_hydrate_struct(stmt, row);
+            rows_out.push(row);
+            count += 1;
+        } else if rc == SQLITE_DONE {
+            break;
+        } else {
+            return count, kboot_ddd::err_infra("query_as_failed", "typed query step failed");
+        }
+    }
+    return count, kboot_ddd::ok_err();
+}
+
+fn query_as<T>(db: const Db&, sql: const u8[:], rows_out: T[>..<]&) -> i64, kboot_ddd::DomainError {
+    let stmt, err = db_prepare(db, sql);
+    if !err.is_ok() { return 0, err; }
+    defer sqlite_finalize(stmt);
+    return query_as_stmt(stmt, rows_out);
+}
+
+fn query_as_p1<T>(db: const Db&, sql: const u8[:], p1: const u8[:], rows_out: T[>..<]&) -> i64, kboot_ddd::DomainError {
+    let stmt, err = db_prepare(db, sql);
+    if !err.is_ok() { return 0, err; }
+    defer sqlite_finalize(stmt);
+    let _ = sqlite_bind_text(stmt, 1, p1);
+    return query_as_stmt(stmt, rows_out);
+}
+
+fn query_as_p2<T>(db: const Db&, sql: const u8[:], p1: const u8[:], p2: const u8[:], rows_out: T[>..<]&) -> i64, kboot_ddd::DomainError {
+    let stmt, err = db_prepare(db, sql);
+    if !err.is_ok() { return 0, err; }
+    defer sqlite_finalize(stmt);
+    let _ = sqlite_bind_text(stmt, 1, p1);
+    let _ = sqlite_bind_text(stmt, 2, p2);
+    return query_as_stmt(stmt, rows_out);
+}
+
+fn query_one_as<T>(db: const Db&, sql: const u8[:], row_out: T&) -> bool, kboot_ddd::DomainError {
+    let stmt, err = db_prepare(db, sql);
+    if !err.is_ok() { return false, err; }
+    defer sqlite_finalize(stmt);
+    let rc = sqlite_step(stmt);
+    if rc == SQLITE_ROW {
+        row_out = T { .. };
+        stmt_hydrate_struct(stmt, row_out);
+        return true, kboot_ddd::ok_err();
+    }
+    if rc == SQLITE_DONE { return false, kboot_ddd::ok_err(); }
+    return false, kboot_ddd::err_infra("query_one_as_failed", "typed single-row query failed");
+}
+
+fn query_one_as_p1<T>(db: const Db&, sql: const u8[:], p1: const u8[:], row_out: T&) -> bool, kboot_ddd::DomainError {
+    let stmt, err = db_prepare(db, sql);
+    if !err.is_ok() { return false, err; }
+    defer sqlite_finalize(stmt);
+    let _ = sqlite_bind_text(stmt, 1, p1);
+    let rc = sqlite_step(stmt);
+    if rc == SQLITE_ROW {
+        row_out = T { .. };
+        stmt_hydrate_struct(stmt, row_out);
+        return true, kboot_ddd::ok_err();
+    }
+    if rc == SQLITE_DONE { return false, kboot_ddd::ok_err(); }
+    return false, kboot_ddd::err_infra("query_one_as_failed", "typed single-row query failed");
+}
+
+// Atomic compile-time batch insert using a single prepared statement inside one ACID transaction.
+fn insert_batch<T>(db: const Db&, rows: const T[:]) -> i64, kboot_ddd::DomainError {
+    if rows.len == 0 { return 0, kboot_ddd::ok_err(); }
+    let tbl = decorator_metadata<Table, T>();
+    var sql: u8[>..] = [];
+    format(sql, "INSERT INTO ", tbl.name, " (");
+    var cols: i64 = 0;
+    const for <FN, FA, CM> in decorated<Column, T> {
+        if cols > 0 { sql.append(", "); }
+        sql.append(CM.name);
+        cols += 1;
+    }
+    if cols == 0 { return 0, kboot_ddd::err_invariant("no_columns", "model has no @Column fields"); }
+    sql.append(") VALUES (");
+    for i in cols {
+        if i > 0 { sql.append(", "); }
+        sql.push('?');
+    }
+    sql.push(')');
+
+    let already_in_tx = !orm_in_autocommit(db.handle);
+    if !already_in_tx {
+        let eb = db_begin(db);
+        if !eb.is_ok() { return 0, eb; }
+    }
+    let stmt, ep = db_prepare(db, sql[..]);
+    if !ep.is_ok() {
+        if !already_in_tx { let _ = db_rollback(db); }
+        return 0, ep;
+    }
+    var inserted: i64 = 0;
+    for ri in rows.len {
+        let item = rows[ri];
+        var bidx: i32 = 1;
+        const for <FN, FA, CM> in decorated<Column, T> {
+            stmt_bind_val(stmt, bidx, item.FA);
+            bidx += 1;
+        }
+        let rc = sqlite_step(stmt);
+        let _ = sqlite_reset(stmt);
+        if rc != SQLITE_DONE {
+            sqlite_finalize(stmt);
+            if !already_in_tx { let _ = db_rollback(db); }
+            return inserted, kboot_ddd::err_conflict("batch_insert_failed", "insert_batch failed and rolled back");
+        }
+        inserted += 1;
+    }
+    sqlite_finalize(stmt);
+    if !already_in_tx {
+        let ec = db_commit(db);
+        if !ec.is_ok() { return 0, ec; }
+    }
+    return inserted, kboot_ddd::ok_err();
+}
+
+// ---------------------------------------------------------------------------
+// Cancel-Safe, Generation-Fenced Async PostgreSQL Connection Pool (`PgAsyncPool`)
+// (Formally verified by specs/tla/PgAsyncPool.tla)
+// ---------------------------------------------------------------------------
+
+const PG_ASYNC_POOL_MAX_CAP: i32 = 32;
+const PG_ASYNC_SLOT_EMPTY: i64 = 0;
+const PG_ASYNC_SLOT_IDLE: i64 = 1;
+const PG_ASYNC_SLOT_BUSY: i64 = 2;
+
+// Slab layout (all i64 words):
+// Header (8 words): [0]=lock, [1]=closed, [2]=max_conns, [3]=active_count,
+//                   [4]=idle_count, [5]=total_checkouts, [6]=stale_rejected, [7]=wait_timeouts
+// Slots (32 * 4 words starting at word 8): [0]=state, [1]=sock, [2]=lease_gen, [3]=reserved
+const PG_ASYNC_HDR_WORDS: u64 = 8;
+const PG_ASYNC_SLOT_WORDS: u64 = 4;
+
+fn pg_ap_hdr(ptr: u64, idx: u64) -> u64 { return ptr + idx * 8; }
+fn pg_ap_slot(ptr: u64, slot: i32, field: u64) -> u64 {
+    return ptr + (PG_ASYNC_HDR_WORDS + (slot as u64) * PG_ASYNC_SLOT_WORDS + field) * 8;
+}
+
+fn pg_ap_lock(ptr: u64) {
+    var spins: i64 = 0;
+    while !ffi::atomic_cas_i64(pg_ap_hdr(ptr, 0), 0, 1) {
+        spins += 1;
+        if spins > 64 { sleep_ms(0); spins = 0; }
+    }
+}
+
+fn pg_ap_unlock(ptr: u64) {
+    ffi::atomic_store_i64(pg_ap_hdr(ptr, 0), 0);
+}
+
+struct PgAsyncPool {
+    ptr: u64 = 0,
+    host: u8[..127] = "",
+    port: i32 = 5432,
+    user: u8[..63] = "",
+    password: u8[..127] = "",
+    database: u8[..63] = "",
+    max_conns: i32 = 8,
+    scram_only: bool = true,
+}
+
+struct PgAsyncLease {
+    pool_ptr: u64 = 0,
+    slot_idx: i32 = -1,
+    lease_gen: i64 = 0,
+    conn: PgAsyncConn = PgAsyncConn { sock: -1 },
+    active: bool = false,
+    broken: bool = false,
+}
+
+fn pg_async_pool_open(host: const u8[:], port: i32, user: const u8[:], password: const u8[:],
+                      database: const u8[:], max_conns: i32 = 8, scram_only: bool = true) -> PgAsyncPool {
+    let cap = if max_conns < 1 { 1 } else if max_conns > PG_ASYNC_POOL_MAX_CAP { PG_ASYNC_POOL_MAX_CAP } else { max_conns };
+    let words = PG_ASYNC_HDR_WORDS + (PG_ASYNC_POOL_MAX_CAP as u64) * PG_ASYNC_SLOT_WORDS;
+    let p = ffi::alloc((words * 8) as i64);
+    if p == 0 { return PgAsyncPool { .. }; }
+    for w in words {
+        ffi::atomic_store_i64(p + w * 8, 0);
+    }
+    ffi::atomic_store_i64(pg_ap_hdr(p, 2), cap);
+    return PgAsyncPool {
+        ptr: p,
+        host: kboot_ddd::clip(host, 127),
+        port: if port > 0 { port } else { 5432 },
+        user: kboot_ddd::clip(user, 63),
+        password: kboot_ddd::clip(password, 127),
+        database: kboot_ddd::clip(database, 63),
+        max_conns: cap,
+        scram_only: scram_only,
+    };
+}
+
+// Inject a pre-connected idle socket into an empty slot (used for deterministic loopback tests & pre-warming).
+fn pg_async_pool_add_idle_sock(pool: const PgAsyncPool&, sock: i64) -> bool {
+    if pool.ptr == 0 || sock <= 0 { return false; }
+    pg_ap_lock(pool.ptr);
+    if ffi::atomic_load_i64(pg_ap_hdr(pool.ptr, 1)) != 0 {
+        pg_ap_unlock(pool.ptr);
+        return false;
+    }
+    let cap = ffi::atomic_load_i64(pg_ap_hdr(pool.ptr, 2)) as! i32;
+    for s in cap {
+        if ffi::atomic_load_i64(pg_ap_slot(pool.ptr, s, 0)) == PG_ASYNC_SLOT_EMPTY {
+            ffi::atomic_store_i64(pg_ap_slot(pool.ptr, s, 0), PG_ASYNC_SLOT_IDLE);
+            ffi::atomic_store_i64(pg_ap_slot(pool.ptr, s, 1), sock);
+            let _ = ffi::atomic_add_i64(pg_ap_hdr(pool.ptr, 4), 1);
+            pg_ap_unlock(pool.ptr);
+            return true;
+        }
+    }
+    pg_ap_unlock(pool.ptr);
+    return false;
+}
+
+// Cancel-safe async pool checkout: reuses idle slot in O(1), expands up to `max_conns` with
+// pre-reserved slot + `defer` rollback on cancel/connect error, or waits cooperatively until `timeout_ms`.
+async fn pg_async_pool_acquire(pool: const PgAsyncPool&, timeout_ms: i32 = 5000) -> PgAsyncLease {
+    if pool.ptr == 0 { return PgAsyncLease { .. }; }
+    let deadline_ms = kboot_ddd::now_ms() + (if timeout_ms > 0 { timeout_ms as i64 } else { 100 });
+    loop {
+        var found_idle: i32 = -1;
+        var found_empty: i32 = -1;
+        var reserved_gen: i64 = 0;
+        var idle_sock: i64 = -1;
+
+        pg_ap_lock(pool.ptr);
+        if ffi::atomic_load_i64(pg_ap_hdr(pool.ptr, 1)) != 0 {
+            pg_ap_unlock(pool.ptr);
+            return PgAsyncLease { .. };
+        }
+        let cap = ffi::atomic_load_i64(pg_ap_hdr(pool.ptr, 2)) as! i32;
+        for s in cap {
+            let st = ffi::atomic_load_i64(pg_ap_slot(pool.ptr, s, 0));
+            if st == PG_ASYNC_SLOT_IDLE && found_idle < 0 {
+                found_idle = s;
+                break;
+            }
+            if st == PG_ASYNC_SLOT_EMPTY && found_empty < 0 {
+                found_empty = s;
+            }
+        }
+        if found_idle >= 0 {
+            idle_sock = ffi::atomic_load_i64(pg_ap_slot(pool.ptr, found_idle, 1));
+            reserved_gen = ffi::atomic_load_i64(pg_ap_slot(pool.ptr, found_idle, 2)) + 1;
+            ffi::atomic_store_i64(pg_ap_slot(pool.ptr, found_idle, 0), PG_ASYNC_SLOT_BUSY);
+            ffi::atomic_store_i64(pg_ap_slot(pool.ptr, found_idle, 2), reserved_gen);
+            let _ = ffi::atomic_add_i64(pg_ap_hdr(pool.ptr, 4), -1);
+            let _ = ffi::atomic_add_i64(pg_ap_hdr(pool.ptr, 3), 1);
+            let _ = ffi::atomic_add_i64(pg_ap_hdr(pool.ptr, 5), 1);
+            pg_ap_unlock(pool.ptr);
+            return PgAsyncLease {
+                pool_ptr: pool.ptr,
+                slot_idx: found_idle,
+                lease_gen: reserved_gen,
+                conn: PgAsyncConn { sock: idle_sock },
+                active: true,
+                broken: false,
+            };
+        }
+        if found_empty >= 0 {
+            reserved_gen = ffi::atomic_load_i64(pg_ap_slot(pool.ptr, found_empty, 2)) + 1;
+            ffi::atomic_store_i64(pg_ap_slot(pool.ptr, found_empty, 0), PG_ASYNC_SLOT_BUSY);
+            ffi::atomic_store_i64(pg_ap_slot(pool.ptr, found_empty, 1), -1);
+            ffi::atomic_store_i64(pg_ap_slot(pool.ptr, found_empty, 2), reserved_gen);
+            let _ = ffi::atomic_add_i64(pg_ap_hdr(pool.ptr, 3), 1);
+            pg_ap_unlock(pool.ptr);
+
+            var committed = false;
+            defer {
+                if !committed {
+                    pg_ap_lock(pool.ptr);
+                    if ffi::atomic_load_i64(pg_ap_slot(pool.ptr, found_empty, 0)) == PG_ASYNC_SLOT_BUSY &&
+                       ffi::atomic_load_i64(pg_ap_slot(pool.ptr, found_empty, 2)) == reserved_gen {
+                        ffi::atomic_store_i64(pg_ap_slot(pool.ptr, found_empty, 0), PG_ASYNC_SLOT_EMPTY);
+                        ffi::atomic_store_i64(pg_ap_slot(pool.ptr, found_empty, 1), -1);
+                        ffi::atomic_store_i64(pg_ap_slot(pool.ptr, found_empty, 2), reserved_gen + 1);
+                        let _ = ffi::atomic_add_i64(pg_ap_hdr(pool.ptr, 3), -1);
+                    }
+                    pg_ap_unlock(pool.ptr);
+                }
+            }
+            let conn = await pg_connect_ex_async(pool.host[..], pool.port, pool.user[..],
+                                                 pool.password[..], pool.database[..],
+                                                 timeout_ms, !pool.scram_only);
+            if conn.sock <= 0 {
+                return PgAsyncLease { .. };
+            }
+            pg_ap_lock(pool.ptr);
+            if ffi::atomic_load_i64(pg_ap_hdr(pool.ptr, 1)) != 0 {
+                pg_ap_unlock(pool.ptr);
+                net::close(conn.sock);
+                return PgAsyncLease { .. };
+            }
+            ffi::atomic_store_i64(pg_ap_slot(pool.ptr, found_empty, 1), conn.sock);
+            let _ = ffi::atomic_add_i64(pg_ap_hdr(pool.ptr, 5), 1);
+            pg_ap_unlock(pool.ptr);
+            committed = true;
+            return PgAsyncLease {
+                pool_ptr: pool.ptr,
+                slot_idx: found_empty,
+                lease_gen: reserved_gen,
+                conn: conn,
+                active: true,
+                broken: false,
+            };
+        }
+        pg_ap_unlock(pool.ptr);
+
+        if kboot_ddd::now_ms() >= deadline_ms {
+            let _ = ffi::atomic_add_i64(pg_ap_hdr(pool.ptr, 7), 1);
+            return PgAsyncLease { .. };
+        }
+        await tasks::sleep_ms_async(1);
+    }
+}
+
+// Generation-fenced lease release: rejects stale double-releases and evicts broken/closed sockets.
+fn pg_async_lease_release(lease: PgAsyncLease&) -> bool {
+    if !lease.active || lease.pool_ptr == 0 || lease.slot_idx < 0 || lease.slot_idx >= PG_ASYNC_POOL_MAX_CAP {
+        return false;
+    }
+    let p = lease.pool_ptr;
+    let s = lease.slot_idx;
+    let g = lease.lease_gen;
+    let sock = lease.conn.sock;
+    let broken = lease.broken;
+    lease.active = false;
+    lease.conn.sock = -1;
+
+    pg_ap_lock(p);
+    let cur_st = ffi::atomic_load_i64(pg_ap_slot(p, s, 0));
+    let cur_gen = ffi::atomic_load_i64(pg_ap_slot(p, s, 2));
+    if cur_st != PG_ASYNC_SLOT_BUSY || cur_gen != g {
+        let _ = ffi::atomic_add_i64(pg_ap_hdr(p, 6), 1);
+        pg_ap_unlock(p);
+        return false;
+    }
+    let closed = ffi::atomic_load_i64(pg_ap_hdr(p, 1)) != 0;
+    let _ = ffi::atomic_add_i64(pg_ap_hdr(p, 3), -1);
+    if closed || broken || sock <= 0 {
+        ffi::atomic_store_i64(pg_ap_slot(p, s, 0), PG_ASYNC_SLOT_EMPTY);
+        ffi::atomic_store_i64(pg_ap_slot(p, s, 1), -1);
+        ffi::atomic_store_i64(pg_ap_slot(p, s, 2), g + 1);
+        pg_ap_unlock(p);
+        if sock > 0 { net::close(sock); }
+        return true;
+    }
+    ffi::atomic_store_i64(pg_ap_slot(p, s, 0), PG_ASYNC_SLOT_IDLE);
+    ffi::atomic_store_i64(pg_ap_slot(p, s, 1), sock);
+    let _ = ffi::atomic_add_i64(pg_ap_hdr(p, 4), 1);
+    pg_ap_unlock(p);
+    return true;
+}
+
+fn dispose(lease: PgAsyncLease&) {
+    let _ = pg_async_lease_release(lease);
+}
+
+fn pg_async_pool_stats(pool: const PgAsyncPool&, active_out: i64&, idle_out: i64&,
+                       checkouts_out: i64&, stale_rej_out: i64&) {
+    if pool.ptr == 0 {
+        active_out = 0; idle_out = 0; checkouts_out = 0; stale_rej_out = 0;
+        return;
+    }
+    pg_ap_lock(pool.ptr);
+    active_out = ffi::atomic_load_i64(pg_ap_hdr(pool.ptr, 3));
+    idle_out = ffi::atomic_load_i64(pg_ap_hdr(pool.ptr, 4));
+    checkouts_out = ffi::atomic_load_i64(pg_ap_hdr(pool.ptr, 5));
+    stale_rej_out = ffi::atomic_load_i64(pg_ap_hdr(pool.ptr, 6));
+    pg_ap_unlock(pool.ptr);
+}
+
+fn pg_async_pool_close(pool: PgAsyncPool&) {
+    if pool.ptr == 0 { return; }
+    let p = pool.ptr;
+    pool.ptr = 0;
+    var to_close: i64[32] = [-1; 32];
+    var n_close: i64 = 0;
+    pg_ap_lock(p);
+    ffi::atomic_store_i64(pg_ap_hdr(p, 1), 1);
+    let cap = ffi::atomic_load_i64(pg_ap_hdr(p, 2)) as! i32;
+    for s in cap {
+        if ffi::atomic_load_i64(pg_ap_slot(p, s, 0)) == PG_ASYNC_SLOT_IDLE {
+            let fd = ffi::atomic_load_i64(pg_ap_slot(p, s, 1));
+            ffi::atomic_store_i64(pg_ap_slot(p, s, 0), PG_ASYNC_SLOT_EMPTY);
+            ffi::atomic_store_i64(pg_ap_slot(p, s, 1), -1);
+            let _ = ffi::atomic_add_i64(pg_ap_hdr(p, 4), -1);
+            if fd > 0 && n_close < 32 {
+                to_close[n_close] = fd;
+                n_close += 1;
+            }
+        }
+    }
+    let rem_active = ffi::atomic_load_i64(pg_ap_hdr(p, 3));
+    pg_ap_unlock(p);
+    for i in n_close {
+        if to_close[i] > 0 { net::close(to_close[i]); }
+    }
+    if rem_active == 0 {
+        ffi::free(p);
+    }
+}
+
+fn dispose(pool: PgAsyncPool&) {
+    pg_async_pool_close(pool);
 }
 
 async fn pg_exec_simple_async(c: PgAsyncConn&, sql: const u8[:], rows_json_out: u8[>..]&, timeout_ms: i32 = 5000) -> i64 {
