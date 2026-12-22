@@ -101,7 +101,7 @@ struct SqliteConnSlot {
     clock: u64 = 0,
     hits: i64 = 0,
     misses: i64 = 0,
-    cache: StmtCacheSlot[64] = [StmtCacheSlot { .. }; 64],
+    cache: StmtCacheSlot[32] = [StmtCacheSlot { .. }; 32],
 }
 
 let PG_STMT_TAG: u64 = 0x8000000000000000;
@@ -130,22 +130,43 @@ struct PgStmtMeta {
     wire_len: i64 = 0,
 }
 
+let ORM_POOL_CAP: i64 = 32;
+let STMT_CACHE_CAP: i64 = 32;
 let PG_STMT_CAP: i64 = 128;
 let PG_ARENA_CAP: i64 = 4194304;
 let PG_COL_CAP: i64 = 1024;
 let PG_ROW_CAP: i64 = 32768;
 
-var g_orm_pool: SqliteConnSlot[256] = [SqliteConnSlot { .. }; 256];
+var g_orm_pool: SqliteConnSlot[32] = [SqliteConnSlot { .. }; 32];
 var g_pg_active: i64 = 0;
-var g_pg_slots: PgStmtMeta[128] = [PgStmtMeta { .. }; 128];
+var g_pg_slots: PgStmtMeta[>..<] = [];
 var g_pg_arena_used: i64 = 0;
 var g_pg_col_used: i64 = 0;
 var g_pg_row_used: i64 = 0;
-var g_pg_arena: u8[4194304] = [0; 4194304];
-var g_pg_col_names: u8[..63][1024] = [""; 1024];
-var g_pg_col_oids: i64[1024] = [0; 1024];
-var g_pg_row_offsets: i64[32768] = [0; 32768];
+var g_pg_arena: u8[>..] = [];
+var g_pg_col_names: u8[..63][>..<] = [];
+var g_pg_col_oids: i64[>..] = [];
+var g_pg_row_offsets: i64[>..] = [];
 var g_orm_lock_buf: u8[16] = [0; 16];
+
+fn pg_ensure_init_locked() {
+    if g_pg_slots.len == 0 {
+        for _ in PG_STMT_CAP { g_pg_slots.push(PgStmtMeta { .. }); }
+    }
+    if g_pg_arena.len == 0 {
+        var z: u8[1024] = [0; 1024];
+        for _ in (PG_ARENA_CAP / 1024) { g_pg_arena.append(z[..]); }
+    }
+    if g_pg_col_names.len == 0 {
+        for _ in PG_COL_CAP { g_pg_col_names.push(""); }
+    }
+    if g_pg_col_oids.len == 0 {
+        for _ in PG_COL_CAP { g_pg_col_oids.push(0); }
+    }
+    if g_pg_row_offsets.len == 0 {
+        for _ in PG_ROW_CAP { g_pg_row_offsets.push(0); }
+    }
+}
 
 fn orm_lock_ptr() -> u64 {
     return (ffi::slice_ptr(g_orm_lock_buf[..]) + 7) & 0xFFFFFFFFFFFFFFF8;
@@ -170,25 +191,25 @@ fn sql_fnv1a(s: const u8[:]) -> u64 {
 }
 
 fn orm_raw_db(db_h: u64) -> u64 {
-    if db_h == 0 || db_h > 256 { return 0; }
+    if db_h == 0 || db_h > (ORM_POOL_CAP as u64) { return 0; }
     let idx = (db_h - 1) as i64;
     if !g_orm_pool[idx].active { return 0; }
     return g_orm_pool[idx].raw_db;
 }
 
 fn orm_conn_active(db_h: u64) -> bool {
-    if db_h == 0 || db_h > 256 { return false; }
+    if db_h == 0 || db_h > (ORM_POOL_CAP as u64) { return false; }
     return g_orm_pool[(db_h - 1) as i64].active;
 }
 
 fn orm_is_pg(db_h: u64) -> bool {
-    if db_h == 0 || db_h > 256 { return false; }
+    if db_h == 0 || db_h > (ORM_POOL_CAP as u64) { return false; }
     let idx = (db_h - 1) as i64;
     return g_orm_pool[idx].active && g_orm_pool[idx].is_pg;
 }
 
 fn orm_in_autocommit(db_h: u64) -> bool {
-    if db_h == 0 || db_h > 256 { return true; }
+    if db_h == 0 || db_h > (ORM_POOL_CAP as u64) { return true; }
     let idx = (db_h - 1) as i64;
     if !g_orm_pool[idx].active { return true; }
     if g_orm_pool[idx].is_pg { return !g_orm_pool[idx].pg_in_tx; }
@@ -197,7 +218,7 @@ fn orm_in_autocommit(db_h: u64) -> bool {
 }
 
 fn sqlite_errmsg(db_h: u64, out: u8[>..]&) -> i32 {
-    if db_h == 0 || db_h > 256 { return 0; }
+    if db_h == 0 || db_h > (ORM_POOL_CAP as u64) { return 0; }
     let idx = (db_h - 1) as i64;
     if !g_orm_pool[idx].active { return 0; }
     if g_orm_pool[idx].is_pg {
@@ -238,7 +259,7 @@ fn sqlite_open_raw(path: const u8[:], err_out: u8[>..]&, readonly: bool = false)
     let mu = ffi::mutex_new();
     orm_lock_acquire();
     var slot_idx: i64 = -1;
-    for i in 256 {
+    for i in ORM_POOL_CAP {
         if !g_orm_pool[i].active {
             g_orm_pool[i] = SqliteConnSlot { active: true, raw_db: raw, mu: mu, tx_depth: 0, .. };
             slot_idx = i;
@@ -256,9 +277,9 @@ fn sqlite_open_raw(path: const u8[:], err_out: u8[>..]&, readonly: bool = false)
 }
 
 fn sqlite_close_raw(db_h: u64) {
-    if db_h == 0 || db_h > 256 { return; }
+    if db_h == 0 || db_h > (ORM_POOL_CAP as u64) { return; }
     let idx = (db_h - 1) as i64;
-    var stmts_to_fin: u64[64] = [0; 64];
+    var stmts_to_fin: u64[32] = [0; 32];
     var raw: u64 = 0;
     var pg_s: i64 = -1;
     var is_pg = false;
@@ -270,7 +291,7 @@ fn sqlite_close_raw(db_h: u64) {
         pg_s = g_orm_pool[idx].pg_sock;
         mu = g_orm_pool[idx].mu;
         if mu != 0 { ffi::mutex_lock(mu); }
-        for i in 64 {
+        for i in STMT_CACHE_CAP {
             stmts_to_fin[i] = g_orm_pool[idx].cache[i].stmt;
         }
         g_orm_pool[idx] = SqliteConnSlot { .. };
@@ -283,7 +304,7 @@ fn sqlite_close_raw(db_h: u64) {
         return;
     }
     if raw == 0 { return; }
-    for i in 64 {
+    for i in STMT_CACHE_CAP {
         if stmts_to_fin[i] != 0 {
             let _ = raw_sqlite3_finalize(stmts_to_fin[i]);
         }
@@ -409,7 +430,7 @@ fn db_restore_from_file(db: const Db&, src_path: const u8[:]) -> kboot_ddd::Doma
 }
 
 fn sqlite_prepare_fast(db_h: u64, sql: const u8[:]) -> u64 {
-    if db_h == 0 || db_h > 256 || sql.len == 0 { return 0; }
+    if db_h == 0 || db_h > (ORM_POOL_CAP as u64) || sql.len == 0 { return 0; }
     if orm_is_pg(db_h) {
         return pg_stmt_prepare((db_h - 1) as i64, sql);
     }
@@ -427,7 +448,7 @@ fn sqlite_prepare_fast(db_h: u64, sql: const u8[:]) -> u64 {
     let can_cache = sql.len <= 511;
     if can_cache {
         let h = sql_fnv1a(sql);
-        for i in 64 {
+        for i in STMT_CACHE_CAP {
             if !g_orm_pool[idx].cache[i].in_use &&
                g_orm_pool[idx].cache[i].stmt != 0 &&
                g_orm_pool[idx].cache[i].hash == h &&
@@ -456,7 +477,7 @@ fn sqlite_prepare_fast(db_h: u64, sql: const u8[:]) -> u64 {
     if can_cache {
         var evict: i64 = -1;
         var oldest: u64 = 0xFFFFFFFFFFFFFFFF;
-        for i in 64 {
+        for i in STMT_CACHE_CAP {
             if g_orm_pool[idx].cache[i].stmt == 0 {
                 evict = i;
                 break;
@@ -587,7 +608,7 @@ fn sqlite_finalize(stmt: u64) {
         orm_lock_acquire();
         var found_slot: i64 = -1;
         var mu: u64 = 0;
-        for d in 256 {
+        for d in ORM_POOL_CAP {
             if g_orm_pool[d].active && g_orm_pool[d].raw_db == raw {
                 found_slot = d;
                 mu = g_orm_pool[d].mu;
@@ -598,7 +619,7 @@ fn sqlite_finalize(stmt: u64) {
         orm_lock_release();
         if found_slot >= 0 {
             var returned_to_cache = false;
-            for i in 64 {
+            for i in STMT_CACHE_CAP {
                 if g_orm_pool[found_slot].cache[i].stmt == stmt {
                     let _ = raw_sqlite3_reset(stmt);
                     let _ = raw_sqlite3_clear_bindings(stmt);
@@ -624,12 +645,12 @@ fn sqlite_changes(db_h: u64) -> i64 {
 }
 
 fn sqlite_cache_hits(db_h: u64) -> i64 {
-    if db_h == 0 || db_h > 256 { return 0; }
+    if db_h == 0 || db_h > (ORM_POOL_CAP as u64) { return 0; }
     return g_orm_pool[(db_h - 1) as i64].hits;
 }
 
 fn sqlite_cache_misses(db_h: u64) -> i64 {
-    if db_h == 0 || db_h > 256 { return 0; }
+    if db_h == 0 || db_h > (ORM_POOL_CAP as u64) { return 0; }
     return g_orm_pool[(db_h - 1) as i64].misses;
 }
 
@@ -733,7 +754,7 @@ fn sqlite_cache_get_fast(db_h: u64, key: const u8[:], now_ms: i64, val_out: u8[>
 }
 
 fn sqlite_tx_begin_raw(db_h: u64) -> i32 {
-    if db_h == 0 || db_h > 256 { return 1; }
+    if db_h == 0 || db_h > (ORM_POOL_CAP as u64) { return 1; }
     let idx = (db_h - 1) as i64;
     if !g_orm_pool[idx].active { return 1; }
     if g_orm_pool[idx].is_pg {
@@ -782,7 +803,7 @@ fn orm_sat_exp_ms(now_ms: i64, ttl_ms: i64) -> i64 {
 }
 
 fn sqlite_tx_commit_with_err(db_h: u64, err_out: u8[>..]&) -> i32 {
-    if db_h == 0 || db_h > 256 { return 1; }
+    if db_h == 0 || db_h > (ORM_POOL_CAP as u64) { return 1; }
     let idx = (db_h - 1) as i64;
     if !g_orm_pool[idx].active { return 1; }
     if g_orm_pool[idx].is_pg {
@@ -855,7 +876,7 @@ fn sqlite_tx_commit_raw(db_h: u64) -> i32 {
 }
 
 fn sqlite_tx_rollback_raw(db_h: u64) -> i32 {
-    if db_h == 0 || db_h > 256 { return 1; }
+    if db_h == 0 || db_h > (ORM_POOL_CAP as u64) { return 1; }
     let idx = (db_h - 1) as i64;
     if !g_orm_pool[idx].active { return 1; }
     if g_orm_pool[idx].is_pg {
@@ -1099,7 +1120,7 @@ fn db_open_postgres(host: const u8[:], port: i32, user: const u8[:], password: c
     let mu = ffi::mutex_new();
     orm_lock_acquire();
     var slot_idx: i64 = -1;
-    for i in 256 {
+    for i in ORM_POOL_CAP {
         if !g_orm_pool[i].active {
             g_orm_pool[i] = SqliteConnSlot {
                 active: true,
@@ -3298,7 +3319,7 @@ fn pg_conn_roundtrip_locked(idx: i64, wire: const u8[:], buf_out: u8[>..]&) -> i
 }
 
 fn pg_conn_exec_simple(idx: i64, sql: const u8[:], err_out: u8[>..]&) -> i32 {
-    if idx < 0 || idx >= 256 || !g_orm_pool[idx].active || !g_orm_pool[idx].is_pg {
+    if idx < 0 || idx >= ORM_POOL_CAP || !g_orm_pool[idx].active || !g_orm_pool[idx].is_pg {
         err_out.append("database closed");
         return 1;
     }
@@ -3360,7 +3381,7 @@ fn pg_conn_exec_simple(idx: i64, sql: const u8[:], err_out: u8[>..]&) -> i32 {
 }
 
 fn pg_stmt_slot_idx_locked(stmt: u64) -> i64 {
-    if (stmt & PG_STMT_TAG) == 0 { return -1; }
+    if (stmt & PG_STMT_TAG) == 0 || g_pg_slots.len == 0 { return -1; }
     let raw = (stmt & (~PG_STMT_TAG)) as i64;
     if raw <= 0 || raw > PG_STMT_CAP { return -1; }
     let sidx = raw - 1;
@@ -3481,7 +3502,7 @@ fn pg_pool_compact_locked() {
 }
 
 fn pg_stmt_prepare(db_idx: i64, sql: const u8[:]) -> u64 {
-    if db_idx < 0 || db_idx >= 256 || !g_orm_pool[db_idx].active || !g_orm_pool[db_idx].is_pg {
+    if db_idx < 0 || db_idx >= ORM_POOL_CAP || !g_orm_pool[db_idx].active || !g_orm_pool[db_idx].is_pg {
         return 0;
     }
     if pg_has_nul(sql) {
@@ -3492,6 +3513,7 @@ fn pg_stmt_prepare(db_idx: i64, sql: const u8[:]) -> u64 {
     pg_translate_sql(sql, translated);
 
     orm_lock_acquire();
+    pg_ensure_init_locked();
     var sidx: i64 = -1;
     for i in PG_STMT_CAP {
         if !g_pg_slots[i].active {
@@ -3624,7 +3646,7 @@ fn pg_stmt_step(stmt: u64) -> i32 {
     orm_lock_release();
 
     if !already_exec {
-        if db_idx < 0 || db_idx >= 256 || !g_orm_pool[db_idx].active || !g_orm_pool[db_idx].is_pg {
+        if db_idx < 0 || db_idx >= ORM_POOL_CAP || !g_orm_pool[db_idx].active || !g_orm_pool[db_idx].is_pg {
             orm_lock_acquire();
             if pg_stmt_slot_idx_locked(stmt) == sidx {
                 g_pg_slots[sidx].executed = true;
