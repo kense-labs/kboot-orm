@@ -343,7 +343,7 @@ fn sqlite_exec_raw(db_h: u64, sql: const u8[:], err_out: u8[>..]&) -> i32 {
 
 // Crash-consistent online SQLite backup from an open handle into `dst_path`.
 fn db_backup_to_file(db: const Db&, dst_path: const u8[:]) -> kboot_ddd::DomainError {
-    if db.handle == 0 || db.handle > 32 || dst_path.len == 0 {
+    if db.handle == 0 || db.handle > (ORM_POOL_CAP as u64) || dst_path.len == 0 || pg_has_nul(dst_path) {
         return kboot_ddd::err_validation("db_backup", "invalid database or destination path");
     }
     let idx = (db.handle - 1) as i64;
@@ -354,8 +354,10 @@ fn db_backup_to_file(db: const Db&, dst_path: const u8[:]) -> kboot_ddd::DomainE
         src_raw = g_orm_pool[idx].raw_db;
         mu = g_orm_pool[idx].mu;
     }
+    if mu != 0 { ffi::mutex_lock(mu); }
     orm_lock_release();
     if src_raw == 0 { return kboot_ddd::err_infra("db_backup", "sqlite connection closed"); }
+    defer { if mu != 0 { ffi::mutex_unlock(mu); } }
     var cpath: u8[>..] = []; cpath.append(dst_path); cpath.push(0);
     var dst_raw: u64 = 0;
     if raw_sqlite3_open_v2(cpath[0], dst_raw, SQLITE_OPEN_READWRITE_CREATE, 0) != SQLITE_OK || dst_raw == 0 {
@@ -364,7 +366,6 @@ fn db_backup_to_file(db: const Db&, dst_path: const u8[:]) -> kboot_ddd::DomainE
     }
     let _ = raw_sqlite3_busy_timeout(dst_raw, 5000);
     var main_nm: u8[5] = [109, 97, 105, 110, 0]; // "main"
-    if mu != 0 { ffi::mutex_lock(mu); }
     let bk = raw_sqlite3_backup_init(dst_raw, main_nm[0], src_raw, main_nm[0]);
     var rc: i32 = 1;
     if bk != 0 {
@@ -376,15 +377,26 @@ fn db_backup_to_file(db: const Db&, dst_path: const u8[:]) -> kboot_ddd::DomainE
         let fin = raw_sqlite3_backup_finish(bk);
         if rc == SQLITE_DONE && fin == SQLITE_OK { rc = SQLITE_OK; }
     }
-    if mu != 0 { ffi::mutex_unlock(mu); }
     let _ = raw_sqlite3_close_v2(dst_raw);
     if rc != SQLITE_OK { return kboot_ddd::err_infra("db_backup", "sqlite3_backup failed"); }
     return kboot_ddd::ok_err();
 }
 
+// Pin one read transaction through validation and backup. SQLite treats an
+// empty file as a new database, which must never erase a live destination.
+fn snapshot_valid(raw: u64) -> bool {
+    let begin_sql: u8[6] = [66, 69, 71, 73, 78, 0];
+    if raw_sqlite3_exec(raw, begin_sql[0], 0, 0, 0) != SQLITE_OK { return false; }
+    let sql = "SELECT (SELECT page_count FROM pragma_page_count) > 0 AND (SELECT quick_check FROM pragma_quick_check) = 'ok'";
+    var stmt: u64 = 0;
+    if raw_sqlite3_prepare_v2(raw, sql[0], sql.len as! i32, stmt, 0) != SQLITE_OK { return false; }
+    defer { let _ = raw_sqlite3_finalize(stmt); }
+    return raw_sqlite3_step(stmt) == SQLITE_ROW && raw_sqlite3_column_int64(stmt, 0) == 1;
+}
+
 // Atomically restore an open SQLite handle in-place from a snapshot file (`src_path`).
 fn db_restore_from_file(db: const Db&, src_path: const u8[:]) -> kboot_ddd::DomainError {
-    if db.handle == 0 || db.handle > 32 || src_path.len == 0 {
+    if db.handle == 0 || db.handle > (ORM_POOL_CAP as u64) || src_path.len == 0 || pg_has_nul(src_path) {
         return kboot_ddd::err_validation("db_restore", "invalid database or source path");
     }
     let idx = (db.handle - 1) as i64;
@@ -395,8 +407,10 @@ fn db_restore_from_file(db: const Db&, src_path: const u8[:]) -> kboot_ddd::Doma
         dst_raw = g_orm_pool[idx].raw_db;
         mu = g_orm_pool[idx].mu;
     }
+    if mu != 0 { ffi::mutex_lock(mu); }
     orm_lock_release();
     if dst_raw == 0 { return kboot_ddd::err_infra("db_restore", "sqlite connection closed"); }
+    defer { if mu != 0 { ffi::mutex_unlock(mu); } }
     var cpath: u8[>..] = []; cpath.append(src_path); cpath.push(0);
     var src_raw: u64 = 0;
     if raw_sqlite3_open_v2(cpath[0], src_raw, SQLITE_OPEN_READWRITE, 0) != SQLITE_OK || src_raw == 0 {
@@ -404,9 +418,12 @@ fn db_restore_from_file(db: const Db&, src_path: const u8[:]) -> kboot_ddd::Doma
         return kboot_ddd::err_infra("db_restore", "failed to open snapshot source");
     }
     let _ = raw_sqlite3_busy_timeout(src_raw, 5000);
+    if !snapshot_valid(src_raw) {
+        let _ = raw_sqlite3_close_v2(src_raw);
+        return kboot_ddd::err_infra("db_restore", "invalid or empty SQLite snapshot");
+    }
     var main_nm: u8[5] = [109, 97, 105, 110, 0];
-    if mu != 0 { ffi::mutex_lock(mu); }
-    for i in 64 {
+    for i in STMT_CACHE_CAP {
         if g_orm_pool[idx].cache[i].stmt != 0 && !g_orm_pool[idx].cache[i].in_use {
             let _ = raw_sqlite3_finalize(g_orm_pool[idx].cache[i].stmt);
             g_orm_pool[idx].cache[i] = StmtCacheSlot { .. };
@@ -423,7 +440,6 @@ fn db_restore_from_file(db: const Db&, src_path: const u8[:]) -> kboot_ddd::Doma
         let fin = raw_sqlite3_backup_finish(bk);
         if rc == SQLITE_DONE && fin == SQLITE_OK { rc = SQLITE_OK; }
     }
-    if mu != 0 { ffi::mutex_unlock(mu); }
     let _ = raw_sqlite3_close_v2(src_raw);
     if rc != SQLITE_OK { return kboot_ddd::err_infra("db_restore", "sqlite3_backup restore failed"); }
     return kboot_ddd::ok_err();
@@ -1122,6 +1138,9 @@ fn db_open_postgres(host: const u8[:], port: i32, user: const u8[:], password: c
     var slot_idx: i64 = -1;
     for i in ORM_POOL_CAP {
         if !g_orm_pool[i].active {
+            // Allocate only for a real PostgreSQL connection, before publishing
+            // its slot. Statement preparation must be safe in async disposal.
+            pg_ensure_init_locked();
             g_orm_pool[i] = SqliteConnSlot {
                 active: true,
                 is_pg: true,
@@ -3513,7 +3532,6 @@ fn pg_stmt_prepare(db_idx: i64, sql: const u8[:]) -> u64 {
     pg_translate_sql(sql, translated);
 
     orm_lock_acquire();
-    pg_ensure_init_locked();
     var sidx: i64 = -1;
     for i in PG_STMT_CAP {
         if !g_pg_slots[i].active {
