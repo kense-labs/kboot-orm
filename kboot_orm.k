@@ -43,6 +43,7 @@ extern "sqlite3" {
     fn raw_sqlite3_close_v2(db: u64) -> i32 = "sqlite3_close_v2";
     fn raw_sqlite3_busy_timeout(db: u64, ms: i32) -> i32 = "sqlite3_busy_timeout";
     fn raw_sqlite3_exec(db: u64, sql: const u8&, cb: u64, arg: u64, errmsg: u64) -> i32 = "sqlite3_exec";
+    fn raw_sqlite3_sql(stmt: u64) -> u64 = "sqlite3_sql";
     fn raw_sqlite3_prepare_v2(db: u64, zSql: const u8&, nByte: i32, ppStmt: u64&, pzTail: u64) -> i32 = "sqlite3_prepare_v2";
     fn raw_sqlite3_step(stmt: u64) -> i32 = "sqlite3_step";
     fn raw_sqlite3_reset(stmt: u64) -> i32 = "sqlite3_reset";
@@ -74,7 +75,6 @@ struct StmtCacheSlot {
     stmt: u64 = 0,
     lru: u64 = 0,
     in_use: bool = false,
-    sql: u8[..511] = "",
 }
 
 struct SqliteConnSlot {
@@ -207,6 +207,27 @@ fn sqlite_errmsg(db_h: u64, out: u8[>..]&) -> i32 {
     return 1;
 }
 
+// The prepared statement owns the original SQL until finalization. Compare
+// under the connection mutex, keeping the hash only as a fast rejection.
+fn cached_sql_matches(stmt: u64, sql: const u8[:]) -> bool {
+    let ptr = raw_sqlite3_sql(stmt);
+    if ptr == 0 { return false; }
+    for i in sql.len {
+        let c = ffi::load_u8(ptr + (i as u64));
+        if c == 0 {
+            // sqlite3_prepare_v2 stops at the first statement terminator.
+            // Only SQL whitespace may follow it in a reusable entry.
+            for j in sql.len - i {
+                let b = sql[i + j];
+                if b != 32 && b != 9 && b != 10 && b != 12 && b != 13 { return false; }
+            }
+            return true;
+        }
+        if c != sql[i] { return false; }
+    }
+    return ffi::load_u8(ptr + (sql.len as u64)) == 0;
+}
+
 fn sqlite_open_raw(path: const u8[:], err_out: u8[>..]&) -> u64 {
     var cpath: u8[>..] = [];
     cpath.append(path);
@@ -335,7 +356,7 @@ fn sqlite_prepare_fast(db_h: u64, sql: const u8[:]) -> u64 {
             if !g_orm_pool[idx].cache[i].in_use &&
                g_orm_pool[idx].cache[i].stmt != 0 &&
                g_orm_pool[idx].cache[i].hash == h &&
-               g_orm_pool[idx].cache[i].sql[..] == sql {
+               cached_sql_matches(g_orm_pool[idx].cache[i].stmt, sql) {
                 g_orm_pool[idx].clock += 1;
                 g_orm_pool[idx].cache[i].lru = g_orm_pool[idx].clock;
                 g_orm_pool[idx].cache[i].in_use = true;
@@ -357,7 +378,7 @@ fn sqlite_prepare_fast(db_h: u64, sql: const u8[:]) -> u64 {
     }
     g_orm_pool[idx].misses += 1;
     var evicted_stmt: u64 = 0;
-    if can_cache {
+    if can_cache && cached_sql_matches(st, sql) {
         var evict: i64 = -1;
         var oldest: u64 = 0xFFFFFFFFFFFFFFFF;
         for i in 64 {
@@ -378,7 +399,6 @@ fn sqlite_prepare_fast(db_h: u64, sql: const u8[:]) -> u64 {
                 stmt: st,
                 lru: g_orm_pool[idx].clock,
                 in_use: true,
-                sql: kboot_ddd::clip(sql, 511),
             };
         }
     }

@@ -19,6 +19,7 @@ struct WorkspaceModel {
 }
 
 fn main() {
+    check_statement_reuse();
     // 1. Compile-time DDL generation from @Table / @Column / @PrimaryKey
     var ddl: u8[>..] = [];
     kboot_orm::create_table_sql<WorkspaceModel>(ddl);
@@ -299,4 +300,43 @@ fn main() {
     assert(kboot_ddd::is_err(e_bad_pg));
 
     print("kboot_orm tests passed");
+}
+
+fn check_statement_reuse() {
+    let db, err = kboot_orm::db_open_sqlite(":memory:");
+    assert(!kboot_ddd::is_err(err));
+    defer kboot_orm::db_close(db);
+    var held: u64[65] = [0; 65];
+    for i in 65 {
+        held[i] = kboot_orm::sqlite_prepare_fast(db.handle, "SELECT ?");
+        assert(held[i] != 0);
+        assert(kboot_orm::sqlite_bind_int(held[i], 1, i) == 0);
+    }
+    for i in 65 {
+        assert(kboot_orm::sqlite_step(held[i]) == kboot_orm::SQLITE_ROW);
+        assert(kboot_orm::sqlite_col_int(held[i], 0) == i);
+        kboot_orm::sqlite_finalize(held[i]);
+    }
+    let hits = kboot_orm::db_cache_hits(db);
+    for i in 65 {
+        held[i] = kboot_orm::sqlite_prepare_fast(db.handle, "SELECT ?");
+        assert(held[i] != 0);
+    }
+    assert(kboot_orm::db_cache_hits(db) == hits + 64);
+    for i in 65 { kboot_orm::sqlite_finalize(held[i]); }
+    for i in 80 {
+        let sql = str("SELECT ", i, ";  ");
+        let first = kboot_orm::sqlite_prepare_fast(db.handle, sql[..]);
+        assert(first != 0);
+        assert(kboot_orm::cached_sql_matches(first, sql[..]));
+        assert(!kboot_orm::cached_sql_matches(first, "SELECT"));
+        assert(!kboot_orm::cached_sql_matches(first, str(sql[..], "SELECT 1")[..]));
+        kboot_orm::sqlite_finalize(first);
+        let before = kboot_orm::db_cache_hits(db);
+        let again = kboot_orm::sqlite_prepare_fast(db.handle, sql[..]);
+        assert(kboot_orm::db_cache_hits(db) == before + 1);
+        assert(kboot_orm::sqlite_step(again) == kboot_orm::SQLITE_ROW);
+        assert(kboot_orm::sqlite_col_int(again, 0) == i);
+        kboot_orm::sqlite_finalize(again);
+    }
 }
