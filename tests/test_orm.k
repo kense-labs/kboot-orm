@@ -64,6 +64,23 @@ struct BatchItem {
     cents: i64 = 0,
 }
 
+thread_fn mock_pg_rollback_server(lfd: i64) {
+    let sfd = net::accept(lfd, 3000);
+    if sfd <= 0 { return; }
+    defer net::close(sfd);
+    var rx: u8[>..] = [];
+    let _ = net::read(sfd, rx, 512);
+    // AuthenticationOk('R', len=8, 0) + ReadyForQuery('Z', len=5, 'I')
+    let auth_ok: u8[15] = ['R', 0, 0, 0, 8, 0, 0, 0, 0, 'Z', 0, 0, 0, 5, 'I'];
+    let _ = net::write_all(sfd, auth_ok[..]);
+    rx.clear(); let _ = net::read(sfd, rx, 256);
+    let beg_ok: u8[17] = ['C', 0, 0, 0, 10, 'B', 'E', 'G', 'I', 'N', 0, 'Z', 0, 0, 0, 5, 'T'];
+    let _ = net::write_all(sfd, beg_ok[..]);
+    rx.clear(); let _ = net::read(sfd, rx, 256);
+    let rb_rep: u8[20] = ['C', 0, 0, 0, 13, 'R', 'O', 'L', 'L', 'B', 'A', 'C', 'K', 0, 'Z', 0, 0, 0, 5, 'I'];
+    let _ = net::write_all(sfd, rb_rep[..]);
+}
+
 fn main() {
     // 1. Compile-time DDL generation from @Table / @Column / @PrimaryKey
     var ddl: u8[>..] = [];
@@ -1117,6 +1134,49 @@ fn main() {
             kboot_orm::pg_async_pool_stats(pgp, act, idl, chk, srj);
             assert(act == 0 && idl == 0 && chk == 1);
         }
+    }
+
+    // Wave K-1 regressions: 1024B statement cache, ?N SQL placeholder translation,
+    // URL sslmode/sslrootcert parsing, and PG COMMIT->ROLLBACK CommandComplete rejection.
+    {
+        var long_sql: u8[>..] = [];
+        long_sql.append("SELECT id, slug FROM workspaces WHERE 1 = ? AND (");
+        for _ in 25 { long_sql.append("slug != 'padding_column_value' AND "); }
+        long_sql.append("1 = 1) LIMIT 1");
+        assert(long_sql.len > 600 && long_sql.len < 1023);
+        let hits0 = kboot_orm::db_cache_hits(db);
+        var lq: u8[>..] = [];
+        assert(kboot_orm::db_query_row_json_i64(db, long_sql[..], 1, lq));
+        lq.clear();
+        assert(kboot_orm::db_query_row_json_i64(db, long_sql[..], 1, lq));
+        assert(kboot_orm::db_cache_hits(db) > hits0);
+
+        var tr1: u8[>..] = [];
+        kboot_orm::pg_translate_sql("SELECT * FROM t WHERE a=?1 AND b=?2 AND c=?1", tr1);
+        assert(tr1[..] == "SELECT * FROM t WHERE a=$1 AND b=$2 AND c=$1");
+        var tr2: u8[>..] = [];
+        kboot_orm::pg_translate_sql("SELECT * FROM t WHERE a=? AND b=?", tr2);
+        assert(tr2[..] == "SELECT * FROM t WHERE a=$1 AND b=$2");
+
+        var sm: i32 = 0;
+        var cap: u8[>..] = [];
+        assert(kboot_orm::pg_parse_url_ssl("postgres://u:p@127.0.0.1:5432/db?sslmode=disable", sm, cap) && sm == kboot_orm::PG_SSL_DISABLE);
+        assert(kboot_orm::pg_parse_url_ssl("postgres://u:p@127.0.0.1:5432/db?sslmode=prefer", sm, cap) && sm == kboot_orm::PG_SSL_PREFER);
+        assert(kboot_orm::pg_parse_url_ssl("postgres://u:p@127.0.0.1:5432/db?sslmode=verify-full&sslrootcert=/tmp/ca.pem", sm, cap) && sm == kboot_orm::PG_SSL_REQUIRE && cap[..] == "/tmp/ca.pem");
+        assert(!kboot_orm::pg_parse_url_ssl("postgres://u:p@127.0.0.1:5432/db?sslmode=bogus", sm, cap));
+
+        // Mock PG server: accept startup, return CommandComplete("ROLLBACK") to COMMIT -> db_commit must fail!
+        let pl = net::listen_tcp("127.0.0.1", 0);
+        assert(pl > 0);
+        defer net::close(pl);
+        let pport = net::local_port(pl);
+        let tid = thread_spawn(mock_pg_rollback_server, pl);
+        var pgdb, epg = kboot_orm::db_open_postgres("127.0.0.1", pport, "u", "p", "d");
+        assert(!kboot_ddd::is_err(epg));
+        assert(!kboot_ddd::is_err(kboot_orm::db_begin(pgdb)));
+        assert(kboot_ddd::is_err(kboot_orm::db_commit(pgdb)));
+        kboot_orm::db_close(pgdb);
+        thread_wait(tid);
     }
 
     print("kboot_orm tests passed");
