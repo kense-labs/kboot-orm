@@ -87,21 +87,25 @@ struct SqliteConnSlot {
     active: bool = false,
     is_pg: bool = false,
     raw_db: u64 = 0,
-    pg_sock: i64 = -1,
+    pg_sock: i64 = 0,
     pg_changes: i64 = 0,
     pg_in_tx: bool = false,
     pg_last_err: u8[..255] = "",
     pg_host: u8[..127] = "",
-    pg_port: i32 = 5432,
+    pg_port: i32 = 0,
     pg_user: u8[..63] = "",
     pg_pass: u8[..127] = "",
     pg_db: u8[..63] = "",
     mu: u64 = 0,
     tx_depth: i32 = 0,
+    cache_slot: i32 = -1,
     clock: u64 = 0,
     hits: i64 = 0,
     misses: i64 = 0,
-    cache: StmtCacheSlot[32] = [StmtCacheSlot { .. }; 32],
+}
+
+struct StmtCacheBlock {
+    slots: StmtCacheSlot[16] = [StmtCacheSlot { .. }; 16],
 }
 
 let PG_STMT_TAG: u64 = 0x8000000000000000;
@@ -130,14 +134,17 @@ struct PgStmtMeta {
     wire_len: i64 = 0,
 }
 
-let ORM_POOL_CAP: i64 = 32;
-let STMT_CACHE_CAP: i64 = 32;
+let ORM_POOL_CAP: i64 = 256;
+let STMT_CACHE_POOL_CAP: i64 = 64;
+let STMT_CACHE_CAP: i64 = 16;
 let PG_STMT_CAP: i64 = 128;
 let PG_ARENA_CAP: i64 = 4194304;
 let PG_COL_CAP: i64 = 1024;
 let PG_ROW_CAP: i64 = 32768;
 
-var g_orm_pool: SqliteConnSlot[32] = [SqliteConnSlot { .. }; 32];
+var g_orm_pool: SqliteConnSlot[256] = [SqliteConnSlot { .. }; 256];
+var g_orm_caches: StmtCacheBlock[64] = [StmtCacheBlock { .. }; 64];
+var g_orm_cache_used: bool[64] = [false; 64];
 var g_pg_active: i64 = 0;
 var g_pg_slots: PgStmtMeta[>..<] = [];
 var g_pg_arena_used: i64 = 0;
@@ -261,7 +268,15 @@ fn sqlite_open_raw(path: const u8[:], err_out: u8[>..]&, readonly: bool = false)
     var slot_idx: i64 = -1;
     for i in ORM_POOL_CAP {
         if !g_orm_pool[i].active {
-            g_orm_pool[i] = SqliteConnSlot { active: true, raw_db: raw, mu: mu, tx_depth: 0, .. };
+            var cslot: i32 = -1;
+            for c in STMT_CACHE_POOL_CAP {
+                if !g_orm_cache_used[c] {
+                    g_orm_cache_used[c] = true;
+                    cslot = c as i32;
+                    break;
+                }
+            }
+            g_orm_pool[i] = SqliteConnSlot { active: true, raw_db: raw, mu: mu, tx_depth: 0, cache_slot: cslot, .. };
             slot_idx = i;
             break;
         }
@@ -279,7 +294,7 @@ fn sqlite_open_raw(path: const u8[:], err_out: u8[>..]&, readonly: bool = false)
 fn sqlite_close_raw(db_h: u64) {
     if db_h == 0 || db_h > (ORM_POOL_CAP as u64) { return; }
     let idx = (db_h - 1) as i64;
-    var stmts_to_fin: u64[32] = [0; 32];
+    var stmts_to_fin: u64[16] = [0; 16];
     var raw: u64 = 0;
     var pg_s: i64 = -1;
     var is_pg = false;
@@ -290,9 +305,14 @@ fn sqlite_close_raw(db_h: u64) {
         raw = g_orm_pool[idx].raw_db;
         pg_s = g_orm_pool[idx].pg_sock;
         mu = g_orm_pool[idx].mu;
+        let cslot = g_orm_pool[idx].cache_slot;
         if mu != 0 { ffi::mutex_lock(mu); }
-        for i in STMT_CACHE_CAP {
-            stmts_to_fin[i] = g_orm_pool[idx].cache[i].stmt;
+        if cslot >= 0 && cslot < STMT_CACHE_POOL_CAP {
+            for i in STMT_CACHE_CAP {
+                stmts_to_fin[i] = g_orm_caches[cslot].slots[i].stmt;
+                g_orm_caches[cslot].slots[i] = StmtCacheSlot { .. };
+            }
+            g_orm_cache_used[cslot] = false;
         }
         g_orm_pool[idx] = SqliteConnSlot { .. };
         if mu != 0 { ffi::mutex_unlock(mu); }
@@ -423,10 +443,13 @@ fn db_restore_from_file(db: const Db&, src_path: const u8[:]) -> kboot_ddd::Doma
         return kboot_ddd::err_infra("db_restore", "invalid or empty SQLite snapshot");
     }
     var main_nm: u8[5] = [109, 97, 105, 110, 0];
-    for i in STMT_CACHE_CAP {
-        if g_orm_pool[idx].cache[i].stmt != 0 && !g_orm_pool[idx].cache[i].in_use {
-            let _ = raw_sqlite3_finalize(g_orm_pool[idx].cache[i].stmt);
-            g_orm_pool[idx].cache[i] = StmtCacheSlot { .. };
+    let r_cslot = g_orm_pool[idx].cache_slot;
+    if r_cslot >= 0 && r_cslot < STMT_CACHE_POOL_CAP {
+        for i in STMT_CACHE_CAP {
+            if g_orm_caches[r_cslot].slots[i].stmt != 0 && !g_orm_caches[r_cslot].slots[i].in_use {
+                let _ = raw_sqlite3_finalize(g_orm_caches[r_cslot].slots[i].stmt);
+                g_orm_caches[r_cslot].slots[i] = StmtCacheSlot { .. };
+            }
         }
     }
     let bk = raw_sqlite3_backup_init(dst_raw, main_nm[0], src_raw, main_nm[0]);
@@ -458,22 +481,23 @@ fn sqlite_prepare_fast(db_h: u64, sql: const u8[:]) -> u64 {
     }
     let raw = g_orm_pool[idx].raw_db;
     let mu = g_orm_pool[idx].mu;
+    let cslot = g_orm_pool[idx].cache_slot;
     if mu != 0 { ffi::mutex_lock(mu); }
     orm_lock_release();
 
-    let can_cache = sql.len <= 511;
+    let can_cache = sql.len <= 511 && cslot >= 0 && cslot < STMT_CACHE_POOL_CAP;
     if can_cache {
         let h = sql_fnv1a(sql);
         for i in STMT_CACHE_CAP {
-            if !g_orm_pool[idx].cache[i].in_use &&
-               g_orm_pool[idx].cache[i].stmt != 0 &&
-               g_orm_pool[idx].cache[i].hash == h &&
-               g_orm_pool[idx].cache[i].sql[..] == sql {
+            if !g_orm_caches[cslot].slots[i].in_use &&
+               g_orm_caches[cslot].slots[i].stmt != 0 &&
+               g_orm_caches[cslot].slots[i].hash == h &&
+               g_orm_caches[cslot].slots[i].sql[..] == sql {
                 g_orm_pool[idx].clock += 1;
-                g_orm_pool[idx].cache[i].lru = g_orm_pool[idx].clock;
-                g_orm_pool[idx].cache[i].in_use = true;
+                g_orm_caches[cslot].slots[i].lru = g_orm_pool[idx].clock;
+                g_orm_caches[cslot].slots[i].in_use = true;
                 g_orm_pool[idx].hits += 1;
-                let st_hit = g_orm_pool[idx].cache[i].stmt;
+                let st_hit = g_orm_caches[cslot].slots[i].stmt;
                 if mu != 0 { ffi::mutex_unlock(mu); }
                 return st_hit;
             }
@@ -494,19 +518,19 @@ fn sqlite_prepare_fast(db_h: u64, sql: const u8[:]) -> u64 {
         var evict: i64 = -1;
         var oldest: u64 = 0xFFFFFFFFFFFFFFFF;
         for i in STMT_CACHE_CAP {
-            if g_orm_pool[idx].cache[i].stmt == 0 {
+            if g_orm_caches[cslot].slots[i].stmt == 0 {
                 evict = i;
                 break;
             }
-            if !g_orm_pool[idx].cache[i].in_use && g_orm_pool[idx].cache[i].lru < oldest {
-                oldest = g_orm_pool[idx].cache[i].lru;
+            if !g_orm_caches[cslot].slots[i].in_use && g_orm_caches[cslot].slots[i].lru < oldest {
+                oldest = g_orm_caches[cslot].slots[i].lru;
                 evict = i;
             }
         }
         if evict >= 0 {
-            evicted_stmt = g_orm_pool[idx].cache[evict].stmt;
+            evicted_stmt = g_orm_caches[cslot].slots[evict].stmt;
             g_orm_pool[idx].clock += 1;
-            g_orm_pool[idx].cache[evict] = StmtCacheSlot {
+            g_orm_caches[cslot].slots[evict] = StmtCacheSlot {
                 hash: sql_fnv1a(sql),
                 stmt: st,
                 lru: g_orm_pool[idx].clock,
@@ -635,13 +659,16 @@ fn sqlite_finalize(stmt: u64) {
         orm_lock_release();
         if found_slot >= 0 {
             var returned_to_cache = false;
-            for i in STMT_CACHE_CAP {
-                if g_orm_pool[found_slot].cache[i].stmt == stmt {
-                    let _ = raw_sqlite3_reset(stmt);
-                    let _ = raw_sqlite3_clear_bindings(stmt);
-                    g_orm_pool[found_slot].cache[i].in_use = false;
-                    returned_to_cache = true;
-                    break;
+            let f_cslot = g_orm_pool[found_slot].cache_slot;
+            if f_cslot >= 0 && f_cslot < STMT_CACHE_POOL_CAP {
+                for i in STMT_CACHE_CAP {
+                    if g_orm_caches[f_cslot].slots[i].stmt == stmt {
+                        let _ = raw_sqlite3_reset(stmt);
+                        let _ = raw_sqlite3_clear_bindings(stmt);
+                        g_orm_caches[f_cslot].slots[i].in_use = false;
+                        returned_to_cache = true;
+                        break;
+                    }
                 }
             }
             if mu != 0 { ffi::mutex_unlock(mu); }
