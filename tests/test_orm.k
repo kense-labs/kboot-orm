@@ -614,11 +614,36 @@ fn main() {
     assert(kboot_orm::db_pool_stats(pool, pstats));
     assert(pstats.total_checkouts == 1 && pstats.total_resets == 1 && pstats.rejected_stale_releases == 1 && pstats.idle_conns == 2);
 
+    // A closed checked-out handle is evicted, then the EMPTY slot is replaced.
+    var dirty_pc = kboot_orm::PooledConn { .. };
+    assert(kboot_orm::db_pool_acquire(pool, dirty_pc).is_ok());
+    kboot_orm::db_close(dirty_pc.db);
+    assert(!kboot_orm::db_pool_release(pool, dirty_pc));
+    var replacement_pc = kboot_orm::PooledConn { .. };
+    assert(kboot_orm::db_pool_acquire(pool, replacement_pc).is_ok());
+    assert(kboot_orm::db_pool_release(pool, replacement_pc));
+
+    var timeout_pool, timeout_open_err = kboot_orm::db_pool_open(kboot_orm::DbPoolConfig { url: ":memory:", max_conns: 1, acquire_timeout_ms: 25, .. });
+    assert(timeout_open_err.is_ok());
+    var held_pc = kboot_orm::PooledConn { .. };
+    assert(kboot_orm::db_pool_acquire(timeout_pool, held_pc).is_ok());
+    var timed_pc = kboot_orm::PooledConn { .. };
+    assert(kboot_ddd::is_err(kboot_orm::db_pool_acquire(timeout_pool, timed_pc)));
+    assert(kboot_orm::db_pool_release(timeout_pool, held_pc));
+    kboot_orm::db_pool_close(timeout_pool);
+    var empty_pool_cfg = kboot_orm::DbPoolConfig { .. };
+    var empty_pool, empty_pool_err = kboot_orm::db_pool_open(empty_pool_cfg);
+    assert(empty_pool.ptr == 0 && kboot_ddd::is_err(empty_pool_err));
+
     // Scoped db_pool_with_tenant (commit + rollback + governance tables + audit chain + meter idempotency)
     let e_tw = kboot_orm::db_pool_with_tenant(pool, scope_a) { db =>
         kboot_orm::init_governance_tables(db)
     };
     assert(e_tw.is_ok());
+    let e_tw_fail = kboot_orm::db_pool_with_tenant(pool, scope_a) { _ =>
+        kboot_ddd::err_validation("pool", "forced rollback")
+    };
+    assert(e_tw_fail.is_err());
     var h1: u8[>..] = [];
     var h2: u8[>..] = [];
     let e_aud = kboot_orm::db_pool_with_tenant(pool, scope_a) { db =>
@@ -789,6 +814,18 @@ fn main() {
     var qlim: i64 = 0; var qused: i64 = 0; var qres: i64 = 0; var qav: i64 = 0;
     assert(kboot_orm::quota_balance(txdb, "orgA:proj1", qlim, qused, qres, qav));
     assert(qlim == 10 && qused == 4 && qres == 0 && qav == 6);
+    let qs_missing, eqs_missing = kboot_orm::quota_settle(txdb, "missing-res", 1, 3000);
+    assert(eqs_missing.is_err() && qs_missing == kboot_orm::QUOTA_NOT_FOUND);
+    let qs_bad, eqs_bad = kboot_orm::quota_settle(txdb, "res_1", 99, 3000);
+    assert(eqs_bad.is_err() && qs_bad == 0);
+    let qs_replay, eqs_replay = kboot_orm::quota_settle(txdb, "res_1", 4, 3000);
+    assert(eqs_replay.is_ok() && qs_replay == kboot_orm::QUOTA_REPLAYED);
+    let qs_released, eqs_released = kboot_orm::quota_settle(txdb, "res_2", 0, 3000);
+    assert(eqs_released.is_err() && qs_released == 0);
+    let qrel_missing, eqrel_missing = kboot_orm::quota_release(txdb, "missing-res", 3000);
+    assert(eqrel_missing.is_err() && qrel_missing == kboot_orm::QUOTA_NOT_FOUND);
+    let qrel_replay, eqrel_replay = kboot_orm::quota_release(txdb, "res_2", 3000);
+    assert(eqrel_replay.is_ok() && qrel_replay == kboot_orm::QUOTA_REPLAYED);
 
     // Idiomatic K `using` / `dispose()` Guards: TxGuard (auto-rollback + commit), StmtGuard, MigrationLockGuard, PoolLease, DbPool, Db
     {
