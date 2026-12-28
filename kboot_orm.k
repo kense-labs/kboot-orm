@@ -80,28 +80,35 @@ struct StmtCacheSlot {
     stmt: u64 = 0,
     lru: u64 = 0,
     in_use: bool = false,
-    sql: u8[..511] = "",
+    sql: u8[..1023] = "",
 }
 
 struct SqliteConnSlot {
     active: bool = false,
     is_pg: bool = false,
     raw_db: u64 = 0,
-    pg_sock: i64 = -1,
+    pg_sock: i64 = 0,
     pg_changes: i64 = 0,
     pg_in_tx: bool = false,
+    pg_tls_active: bool = false,
+    pg_ssl_mode: i32 = 0,
+    pg_ca_path: u8[..255] = "",
     pg_last_err: u8[..255] = "",
     pg_host: u8[..127] = "",
-    pg_port: i32 = 5432,
+    pg_port: i32 = 0,
     pg_user: u8[..63] = "",
     pg_pass: u8[..127] = "",
     pg_db: u8[..63] = "",
     mu: u64 = 0,
     tx_depth: i32 = 0,
+    cache_slot: i32 = -1,
     clock: u64 = 0,
     hits: i64 = 0,
     misses: i64 = 0,
-    cache: StmtCacheSlot[32] = [StmtCacheSlot { .. }; 32],
+}
+
+struct StmtCacheBlock {
+    slots: StmtCacheSlot[16] = [StmtCacheSlot { .. }; 16],
 }
 
 let PG_STMT_TAG: u64 = 0x8000000000000000;
@@ -130,16 +137,20 @@ struct PgStmtMeta {
     wire_len: i64 = 0,
 }
 
-let ORM_POOL_CAP: i64 = 32;
-let STMT_CACHE_CAP: i64 = 32;
+let ORM_POOL_CAP: i64 = 256;
+let STMT_CACHE_POOL_CAP: i64 = 64;
+let STMT_CACHE_CAP: i64 = 16;
 let PG_STMT_CAP: i64 = 128;
-let PG_ARENA_CAP: i64 = 4194304;
+let PG_ARENA_CAP: i64 = 16777216;
 let PG_COL_CAP: i64 = 1024;
 let PG_ROW_CAP: i64 = 32768;
 
-var g_orm_pool: SqliteConnSlot[32] = [SqliteConnSlot { .. }; 32];
+var g_orm_pool: SqliteConnSlot[256] = [SqliteConnSlot { .. }; 256];
+var g_orm_caches: StmtCacheBlock[64] = [StmtCacheBlock { .. }; 64];
+var g_orm_cache_used: bool[64] = [false; 64];
 var g_pg_active: i64 = 0;
 var g_pg_slots: PgStmtMeta[>..<] = [];
+var g_pg_tls: tls::Channel[>..<] = [];
 var g_pg_arena_used: i64 = 0;
 var g_pg_col_used: i64 = 0;
 var g_pg_row_used: i64 = 0;
@@ -152,6 +163,9 @@ var g_orm_lock_buf: u8[16] = [0; 16];
 fn pg_ensure_init_locked() {
     if g_pg_slots.len == 0 {
         for _ in PG_STMT_CAP { g_pg_slots.push(PgStmtMeta { .. }); }
+    }
+    if g_pg_tls.len == 0 {
+        for _ in ORM_POOL_CAP { g_pg_tls.push(tls::Channel { .. }); }
     }
     if g_pg_arena.len == 0 {
         var z: u8[1024] = [0; 1024];
@@ -261,7 +275,15 @@ fn sqlite_open_raw(path: const u8[:], err_out: u8[>..]&, readonly: bool = false)
     var slot_idx: i64 = -1;
     for i in ORM_POOL_CAP {
         if !g_orm_pool[i].active {
-            g_orm_pool[i] = SqliteConnSlot { active: true, raw_db: raw, mu: mu, tx_depth: 0, .. };
+            var cslot: i32 = -1;
+            for c in STMT_CACHE_POOL_CAP {
+                if !g_orm_cache_used[c] {
+                    g_orm_cache_used[c] = true;
+                    cslot = c as i32;
+                    break;
+                }
+            }
+            g_orm_pool[i] = SqliteConnSlot { active: true, raw_db: raw, mu: mu, tx_depth: 0, cache_slot: cslot, .. };
             slot_idx = i;
             break;
         }
@@ -279,7 +301,7 @@ fn sqlite_open_raw(path: const u8[:], err_out: u8[>..]&, readonly: bool = false)
 fn sqlite_close_raw(db_h: u64) {
     if db_h == 0 || db_h > (ORM_POOL_CAP as u64) { return; }
     let idx = (db_h - 1) as i64;
-    var stmts_to_fin: u64[32] = [0; 32];
+    var stmts_to_fin: u64[16] = [0; 16];
     var raw: u64 = 0;
     var pg_s: i64 = -1;
     var is_pg = false;
@@ -290,9 +312,17 @@ fn sqlite_close_raw(db_h: u64) {
         raw = g_orm_pool[idx].raw_db;
         pg_s = g_orm_pool[idx].pg_sock;
         mu = g_orm_pool[idx].mu;
+        let cslot = g_orm_pool[idx].cache_slot;
         if mu != 0 { ffi::mutex_lock(mu); }
-        for i in STMT_CACHE_CAP {
-            stmts_to_fin[i] = g_orm_pool[idx].cache[i].stmt;
+        if cslot >= 0 && cslot < STMT_CACHE_POOL_CAP {
+            for i in STMT_CACHE_CAP {
+                stmts_to_fin[i] = g_orm_caches[cslot].slots[i].stmt;
+                g_orm_caches[cslot].slots[i] = StmtCacheSlot { .. };
+            }
+            g_orm_cache_used[cslot] = false;
+        }
+        if is_pg && g_orm_pool[idx].pg_tls_active && idx < g_pg_tls.len {
+            tls::reset(g_pg_tls[idx]);
         }
         g_orm_pool[idx] = SqliteConnSlot { .. };
         if mu != 0 { ffi::mutex_unlock(mu); }
@@ -423,10 +453,13 @@ fn db_restore_from_file(db: const Db&, src_path: const u8[:]) -> kboot_ddd::Doma
         return kboot_ddd::err_infra("db_restore", "invalid or empty SQLite snapshot");
     }
     var main_nm: u8[5] = [109, 97, 105, 110, 0];
-    for i in STMT_CACHE_CAP {
-        if g_orm_pool[idx].cache[i].stmt != 0 && !g_orm_pool[idx].cache[i].in_use {
-            let _ = raw_sqlite3_finalize(g_orm_pool[idx].cache[i].stmt);
-            g_orm_pool[idx].cache[i] = StmtCacheSlot { .. };
+    let r_cslot = g_orm_pool[idx].cache_slot;
+    if r_cslot >= 0 && r_cslot < STMT_CACHE_POOL_CAP {
+        for i in STMT_CACHE_CAP {
+            if g_orm_caches[r_cslot].slots[i].stmt != 0 && !g_orm_caches[r_cslot].slots[i].in_use {
+                let _ = raw_sqlite3_finalize(g_orm_caches[r_cslot].slots[i].stmt);
+                g_orm_caches[r_cslot].slots[i] = StmtCacheSlot { .. };
+            }
         }
     }
     let bk = raw_sqlite3_backup_init(dst_raw, main_nm[0], src_raw, main_nm[0]);
@@ -458,22 +491,23 @@ fn sqlite_prepare_fast(db_h: u64, sql: const u8[:]) -> u64 {
     }
     let raw = g_orm_pool[idx].raw_db;
     let mu = g_orm_pool[idx].mu;
+    let cslot = g_orm_pool[idx].cache_slot;
     if mu != 0 { ffi::mutex_lock(mu); }
     orm_lock_release();
 
-    let can_cache = sql.len <= 511;
+    let can_cache = sql.len <= 1023 && cslot >= 0 && cslot < STMT_CACHE_POOL_CAP;
     if can_cache {
         let h = sql_fnv1a(sql);
         for i in STMT_CACHE_CAP {
-            if !g_orm_pool[idx].cache[i].in_use &&
-               g_orm_pool[idx].cache[i].stmt != 0 &&
-               g_orm_pool[idx].cache[i].hash == h &&
-               g_orm_pool[idx].cache[i].sql[..] == sql {
+            if !g_orm_caches[cslot].slots[i].in_use &&
+               g_orm_caches[cslot].slots[i].stmt != 0 &&
+               g_orm_caches[cslot].slots[i].hash == h &&
+               g_orm_caches[cslot].slots[i].sql[..] == sql {
                 g_orm_pool[idx].clock += 1;
-                g_orm_pool[idx].cache[i].lru = g_orm_pool[idx].clock;
-                g_orm_pool[idx].cache[i].in_use = true;
+                g_orm_caches[cslot].slots[i].lru = g_orm_pool[idx].clock;
+                g_orm_caches[cslot].slots[i].in_use = true;
                 g_orm_pool[idx].hits += 1;
-                let st_hit = g_orm_pool[idx].cache[i].stmt;
+                let st_hit = g_orm_caches[cslot].slots[i].stmt;
                 if mu != 0 { ffi::mutex_unlock(mu); }
                 return st_hit;
             }
@@ -494,24 +528,24 @@ fn sqlite_prepare_fast(db_h: u64, sql: const u8[:]) -> u64 {
         var evict: i64 = -1;
         var oldest: u64 = 0xFFFFFFFFFFFFFFFF;
         for i in STMT_CACHE_CAP {
-            if g_orm_pool[idx].cache[i].stmt == 0 {
+            if g_orm_caches[cslot].slots[i].stmt == 0 {
                 evict = i;
                 break;
             }
-            if !g_orm_pool[idx].cache[i].in_use && g_orm_pool[idx].cache[i].lru < oldest {
-                oldest = g_orm_pool[idx].cache[i].lru;
+            if !g_orm_caches[cslot].slots[i].in_use && g_orm_caches[cslot].slots[i].lru < oldest {
+                oldest = g_orm_caches[cslot].slots[i].lru;
                 evict = i;
             }
         }
         if evict >= 0 {
-            evicted_stmt = g_orm_pool[idx].cache[evict].stmt;
+            evicted_stmt = g_orm_caches[cslot].slots[evict].stmt;
             g_orm_pool[idx].clock += 1;
-            g_orm_pool[idx].cache[evict] = StmtCacheSlot {
+            g_orm_caches[cslot].slots[evict] = StmtCacheSlot {
                 hash: sql_fnv1a(sql),
                 stmt: st,
                 lru: g_orm_pool[idx].clock,
                 in_use: true,
-                sql: kboot_ddd::clip(sql, 511),
+                sql: kboot_ddd::clip(sql, 1023),
             };
         }
     }
@@ -635,13 +669,16 @@ fn sqlite_finalize(stmt: u64) {
         orm_lock_release();
         if found_slot >= 0 {
             var returned_to_cache = false;
-            for i in STMT_CACHE_CAP {
-                if g_orm_pool[found_slot].cache[i].stmt == stmt {
-                    let _ = raw_sqlite3_reset(stmt);
-                    let _ = raw_sqlite3_clear_bindings(stmt);
-                    g_orm_pool[found_slot].cache[i].in_use = false;
-                    returned_to_cache = true;
-                    break;
+            let f_cslot = g_orm_pool[found_slot].cache_slot;
+            if f_cslot >= 0 && f_cslot < STMT_CACHE_POOL_CAP {
+                for i in STMT_CACHE_CAP {
+                    if g_orm_caches[f_cslot].slots[i].stmt == stmt {
+                        let _ = raw_sqlite3_reset(stmt);
+                        let _ = raw_sqlite3_clear_bindings(stmt);
+                        g_orm_caches[f_cslot].slots[i].in_use = false;
+                        returned_to_cache = true;
+                        break;
+                    }
                 }
             }
             if mu != 0 { ffi::mutex_unlock(mu); }
@@ -1128,8 +1165,36 @@ fn db_open_sqlite(path: const u8[:], readonly: bool = false) -> Db, kboot_ddd::D
 
 fn db_open_postgres(host: const u8[:], port: i32, user: const u8[:], password: const u8[:],
                     database: const u8[:]) -> Db, kboot_ddd::DomainError {
+    return db_open_postgres_ssl(host, port, user, password, database, PG_SSL_DISABLE, "");
+}
+
+fn db_open_postgres_ssl(host: const u8[:], port: i32, user: const u8[:], password: const u8[:],
+                        database: const u8[:], ssl_mode: i32, ca_path: const u8[:]) -> Db, kboot_ddd::DomainError {
     let eff_port = if port > 0 { port } else { 5432 };
-    let sock = pg_connect_ex(host, eff_port, user, password, database, 5000, true);
+    var tls_ch = tls::Channel { .. };
+    var tls_on = false;
+    var sock: i64 = -1;
+    if ssl_mode == PG_SSL_DISABLE {
+        sock = pg_connect_ex(host, eff_port, user, password, database, 5000, true);
+    } else {
+        var ca_der: u8[>..] = [];
+        if ca_path.len > 0 && !pg_load_pem_cert_der(ca_path, ca_der) {
+            return Db { .. }, kboot_ddd::err_validation("sslrootcert", "failed to load postgresql sslrootcert");
+        }
+        var h_own: u8[>..] = []; h_own.append(host);
+        var u_own: u8[>..] = []; u_own.append(user);
+        var p_own: u8[>..] = []; p_own.append(password);
+        var d_own: u8[>..] = []; d_own.append(database);
+        var tc = PgTlsConn { .. };
+        let ok = pg_connect_tls_async(h_own[..], eff_port, u_own[..], p_own[..], d_own[..], ssl_mode, ca_der[..], 5000, true, tc).join();
+        if ok && tc.sock > 0 {
+            sock = tc.sock;
+            tls_on = tc.tls_active;
+            tls_ch = tc.ch;
+            tc.sock = -1;
+            tc.tls_active = false;
+        }
+    }
     if sock <= 0 {
         return Db { .. }, kboot_ddd::err_infra("db_open_failed", "postgresql connection or authentication failed");
     }
@@ -1141,6 +1206,7 @@ fn db_open_postgres(host: const u8[:], port: i32, user: const u8[:], password: c
             // Allocate only for a real PostgreSQL connection, before publishing
             // its slot. Statement preparation must be safe in async disposal.
             pg_ensure_init_locked();
+            g_pg_tls[i] = tls_ch;
             g_orm_pool[i] = SqliteConnSlot {
                 active: true,
                 is_pg: true,
@@ -1148,6 +1214,9 @@ fn db_open_postgres(host: const u8[:], port: i32, user: const u8[:], password: c
                 pg_sock: sock,
                 pg_changes: 0,
                 pg_in_tx: false,
+                pg_tls_active: tls_on,
+                pg_ssl_mode: ssl_mode,
+                pg_ca_path: kboot_ddd::clip(ca_path, 255),
                 pg_last_err: "",
                 pg_host: kboot_ddd::clip(host, 127),
                 pg_port: eff_port,
@@ -1165,6 +1234,7 @@ fn db_open_postgres(host: const u8[:], port: i32, user: const u8[:], password: c
     orm_lock_release();
     if slot_idx < 0 {
         if mu != 0 { ffi::mutex_free(mu); }
+        tls::reset(tls_ch);
         net::close(sock);
         return Db { .. }, kboot_ddd::err_infra("db_open_failed", "kboot_orm connection pool full (max 256)");
     }
@@ -1181,7 +1251,12 @@ fn db_open_url(url: const u8[:]) -> Db, kboot_ddd::DomainError {
         if !pg_parse_url(url, host, port, user, pass, dbname) {
             return Db { .. }, kboot_ddd::err_validation("url", "invalid postgresql connection URL");
         }
-        return db_open_postgres(host[..], port, user[..], pass[..], dbname[..]);
+        var ssl_mode: i32 = PG_SSL_DISABLE;
+        var ca_path: u8[>..] = [];
+        if !pg_parse_url_ssl(url, ssl_mode, ca_path) {
+            return Db { .. }, kboot_ddd::err_validation("sslmode", "unsupported postgresql sslmode");
+        }
+        return db_open_postgres_ssl(host[..], port, user[..], pass[..], dbname[..], ssl_mode, ca_path[..]);
     }
     if starts_with(url, "sqlite://") {
         return db_open_sqlite(url[9..]);
@@ -1970,12 +2045,27 @@ fn migration_applied(db: const Db&, version: const u8[:]) -> bool {
     return sqlite_step(stmt) == SQLITE_ROW;
 }
 
+// CREATE TABLE IF NOT EXISTS can still race in PostgreSQL's system catalog.
+// Serialize bootstrap, version checks and DDL in the same transaction. SQLite
+// already serializes writers with BEGIN IMMEDIATE.
+fn begin_migration(db: const Db&) -> kboot_ddd::DomainError {
+    let begin = db_begin(db);
+    if kboot_ddd::is_err(begin) { return begin; }
+    if db.driver[..] == "postgres" {
+        let lock = db_exec(db, "SELECT pg_advisory_xact_lock(hashtextextended('kboot.orm.migrations', 0))");
+        if kboot_ddd::is_err(lock) {
+            let _ = db_rollback(db);
+            return lock;
+        }
+    }
+    let err = init_framework_tables(db);
+    if kboot_ddd::is_err(err) { let _ = db_rollback(db); }
+    return err;
+}
+
 // Run a versioned migration idempotently inside a transaction. Returns true if newly applied.
 fn run_migration(db: const Db&, version: const u8[:], name: const u8[:], sql: const u8[:]) -> bool, kboot_ddd::DomainError {
-    let e0 = init_framework_tables(db);
-    if kboot_ddd::is_err(e0) { return false, e0; }
-
-    let eb = db_begin(db);
+    let eb = begin_migration(db);
     if kboot_ddd::is_err(eb) { return false, eb; }
     if migration_applied(db, version) {
         let _ = db_rollback(db);
@@ -2008,19 +2098,18 @@ fn run_migration(db: const Db&, version: const u8[:], name: const u8[:], sql: co
 // Enterprise drift-protected migration runner: verifies checksum of already-applied migrations.
 fn run_migration_checked(db: const Db&, version: const u8[:], name: const u8[:],
                          sql: const u8[:], checksum: const u8[:]) -> bool, kboot_ddd::DomainError {
-    let e0 = init_framework_tables(db);
-    if kboot_ddd::is_err(e0) { return false, e0; }
+    let eb = begin_migration(db);
+    if kboot_ddd::is_err(eb) { return false, eb; }
     let e_tbl = db_exec(db, """
         CREATE TABLE IF NOT EXISTS _kboot_migration_checksums (
             version TEXT PRIMARY KEY,
             checksum TEXT NOT NULL
         );
         """);
-    if kboot_ddd::is_err(e_tbl) { return false, e_tbl; }
-
-    // Check applied status & checksum, or apply migration + checksum atomically in one transaction
-    let eb = db_begin(db);
-    if kboot_ddd::is_err(eb) { return false, eb; }
+    if kboot_ddd::is_err(e_tbl) {
+        let _ = db_rollback(db);
+        return false, e_tbl;
+    }
     if migration_applied(db, version) {
         let sel, es = db_prepare(db, "SELECT checksum FROM _kboot_migration_checksums WHERE version = ? LIMIT 1");
         if kboot_ddd::is_err(es) {
@@ -2090,7 +2179,7 @@ fn run_migration_checked(db: const Db&, version: const u8[:], name: const u8[:],
 
 // Roll back an applied versioned migration atomically using `down_sql`. Returns true if rolled back.
 fn rollback_migration(db: const Db&, version: const u8[:], down_sql: const u8[:]) -> bool, kboot_ddd::DomainError {
-    let eb = db_begin(db);
+    let eb = begin_migration(db);
     if kboot_ddd::is_err(eb) { return false, eb; }
     if !migration_applied(db, version) {
         let _ = db_rollback(db);
@@ -3081,6 +3170,57 @@ fn pg_parse_url(url: const u8[:], host_out: u8[>..]&, port_out: i32&,
     return host_out.len > 0;
 }
 
+fn pg_parse_url_ssl(url: const u8[:], ssl_mode_out: i32&, ca_path_out: u8[>..]&) -> bool {
+    ssl_mode_out = PG_SSL_DISABLE;
+    ca_path_out.clear();
+    let qpos = find(url, "?");
+    if qpos < 0 || qpos + 1 >= url.len { return true; }
+    let qs = url[qpos + 1..];
+    var p: i64 = 0;
+    while p < qs.len {
+        var e = p;
+        while e < qs.len && qs[e] != '&' { e += 1; }
+        let kv = qs[p..e];
+        p = e + 1;
+        let eq = find(kv, "=");
+        if eq <= 0 { continue; }
+        let k = kv[..eq];
+        let v = kv[eq + 1..];
+        if k == "sslmode" {
+            if v == "disable" { ssl_mode_out = PG_SSL_DISABLE; }
+            else if v == "prefer" || v == "allow" { ssl_mode_out = PG_SSL_PREFER; }
+            else if v == "require" || v == "verify-ca" || v == "verify-full" { ssl_mode_out = PG_SSL_REQUIRE; }
+            else { return false; }
+        } else if k == "sslrootcert" {
+            pg_url_decode(v, ca_path_out);
+        }
+    }
+    return true;
+}
+
+fn pg_load_pem_cert_der(path: const u8[:], der_out: u8[>..]&) -> bool {
+    der_out.clear();
+    var pem: u8[>..] = [];
+    if !read_file(path, pem) || pem.len == 0 { return false; }
+    let hdr = "-----BEGIN CERTIFICATE-----";
+    let ftr = "-----END CERTIFICATE-----";
+    let s0 = find(pem[..], hdr);
+    if s0 < 0 {
+        // Raw DER fallback
+        der_out.append(pem[..]);
+        return der_out.len > 0;
+    }
+    let body_start = s0 + hdr.len;
+    let s1 = find(pem[body_start..], ftr);
+    if s1 <= 0 { return false; }
+    var b64: u8[>..] = [];
+    for i in s1 {
+        let ch = pem[body_start + i];
+        if ch != '\r' && ch != '\n' && ch != ' ' && ch != '\t' { b64.push(ch); }
+    }
+    return base64::decode(der_out, b64[..]) && der_out.len > 0;
+}
+
 fn pg_translate_sql(sql: const u8[:], out: u8[>..]&) {
     out.clear();
     let trimmed = trim(sql);
@@ -3176,6 +3316,18 @@ fn pg_translate_sql(sql: const u8[:], out: u8[>..]&) {
             continue;
         }
         if c == '?' {
+            if i + 1 < src.len && src[i + 1] >= '1' && src[i + 1] <= '9' {
+                out.push('$');
+                i += 1;
+                var num: i64 = 0;
+                while i < src.len && src[i] >= '0' && src[i] <= '9' {
+                    num = num * 10 + (src[i] - '0');
+                    out.push(src[i]);
+                    i += 1;
+                }
+                if num > param_idx { param_idx = num; }
+                continue;
+            }
             param_idx += 1;
             format(out, "$", param_idx);
             i += 1;
@@ -3274,6 +3426,10 @@ fn pg_parse_cmd_changes(payload: const u8[:]) -> i64 {
 }
 
 fn pg_conn_reconnect_locked(idx: i64) -> bool {
+    if g_orm_pool[idx].pg_tls_active && idx < g_pg_tls.len {
+        tls::reset(g_pg_tls[idx]);
+        g_orm_pool[idx].pg_tls_active = false;
+    }
     if g_orm_pool[idx].pg_sock > 0 {
         net::close(g_orm_pool[idx].pg_sock);
         g_orm_pool[idx].pg_sock = -1;
@@ -3285,9 +3441,24 @@ fn pg_conn_reconnect_locked(idx: i64) -> bool {
     var user: u8[..63] = g_orm_pool[idx].pg_user;
     var pass: u8[..127] = g_orm_pool[idx].pg_pass;
     var dbname: u8[..63] = g_orm_pool[idx].pg_db;
-    let sock = pg_connect_ex(host[..], port, user[..], pass[..], dbname[..], 5000, true);
-    if sock <= 0 { return false; }
-    g_orm_pool[idx].pg_sock = sock;
+    let ssl_mode = g_orm_pool[idx].pg_ssl_mode;
+    var ca_p: u8[..255] = g_orm_pool[idx].pg_ca_path;
+    if ssl_mode == PG_SSL_DISABLE {
+        let sock = pg_connect_ex(host[..], port, user[..], pass[..], dbname[..], 5000, true);
+        if sock <= 0 { return false; }
+        g_orm_pool[idx].pg_sock = sock;
+        return true;
+    }
+    var ca_der: u8[>..] = [];
+    if ca_p.len > 0 && !pg_load_pem_cert_der(ca_p[..], ca_der) { return false; }
+    var tc = PgTlsConn { .. };
+    let ok = pg_connect_tls_async(host[..], port, user[..], pass[..], dbname[..], ssl_mode, ca_der[..], 5000, true, tc).join();
+    if !ok || tc.sock <= 0 { return false; }
+    g_orm_pool[idx].pg_sock = tc.sock;
+    g_orm_pool[idx].pg_tls_active = tc.tls_active;
+    if idx < g_pg_tls.len { g_pg_tls[idx] = tc.ch; }
+    tc.sock = -1;
+    tc.tls_active = false;
     return true;
 }
 
@@ -3304,14 +3475,27 @@ fn pg_conn_roundtrip_locked(idx: i64, wire: const u8[:], buf_out: u8[>..]&) -> i
         }
         buf_out.clear();
         let sock = g_orm_pool[idx].pg_sock;
-        var ok_io = net::write_all(sock, wire);
+        let use_tls = g_orm_pool[idx].pg_tls_active && idx < g_pg_tls.len;
+        var w_own: u8[>..] = [];
+        if use_tls { w_own.append(wire); }
+        var ok_io = if use_tls {
+            pg_tls_write_all_async(sock, true, g_pg_tls[idx], w_own[..], 5000).join()
+        } else {
+            net::write_all(sock, wire)
+        };
         var scan_pos: i64 = 0;
         var saw_err = false;
         var status: i32 = 0;
         if ok_io {
             loop {
                 if buf_out.len > 67108864 { ok_io = false; break; }
-                let n = net::read(sock, buf_out, 16384);
+                var tls_chunk: u8[>..] = [];
+                let n = if use_tls {
+                    pg_tls_read_more_async(sock, true, g_pg_tls[idx], tls_chunk, 5000).join()
+                } else {
+                    net::read(sock, buf_out, 16384)
+                };
+                if use_tls && n > 0 { buf_out.append(tls_chunk[..]); }
                 if n <= 0 { ok_io = false; break; }
                 status = pg_check_ready_inc(buf_out[..], scan_pos, saw_err);
                 if status == -1 { ok_io = false; break; }
@@ -3322,6 +3506,10 @@ fn pg_conn_roundtrip_locked(idx: i64, wire: const u8[:], buf_out: u8[>..]&) -> i
             return status;
         }
         // Transport failure: close broken socket
+        if g_orm_pool[idx].pg_tls_active && idx < g_pg_tls.len {
+            tls::reset(g_pg_tls[idx]);
+            g_orm_pool[idx].pg_tls_active = false;
+        }
         if g_orm_pool[idx].pg_sock > 0 {
             net::close(g_orm_pool[idx].pg_sock);
             g_orm_pool[idx].pg_sock = -1;
@@ -3362,9 +3550,10 @@ fn pg_conn_exec_simple(idx: i64, sql: const u8[:], err_out: u8[>..]&) -> i32 {
     let mu = g_orm_pool[idx].mu;
     if mu != 0 { ffi::mutex_lock(mu); }
     var buf: u8[>..] = [];
-    let st = pg_conn_roundtrip_locked(idx, wire[..], buf);
+    var st = pg_conn_roundtrip_locked(idx, wire[..], buf);
     var err_msg: u8[>..] = [];
     var changes: i64 = 0;
+    let is_commit_cmd = pg_starts_with_ci(trimmed, "commit");
     if st == 1 || st == -2 {
         var pos: i64 = 0;
         while pos + 5 <= buf.len {
@@ -3375,6 +3564,10 @@ fn pg_conn_exec_simple(idx: i64, sql: const u8[:], err_out: u8[>..]&) -> i32 {
             if tag == 'E' && err_msg.len == 0 {
                 pg_extract_err_msg(body, err_msg);
             } else if tag == 'C' {
+                if is_commit_cmd && pg_starts_with_ci(body, "rollback") {
+                    st = -2;
+                    if err_msg.len == 0 { err_msg.append("transaction aborted and rolled back by PostgreSQL"); }
+                }
                 changes += pg_parse_cmd_changes(body);
             } else if tag == 'Z' && body.len >= 1 {
                 g_orm_pool[idx].pg_in_tx = (body[0] != 'I');
@@ -3410,9 +3603,9 @@ fn pg_stmt_slot_idx_locked(stmt: u64) -> i64 {
 
 fn pg_arena_append_locked(src: const u8[:]) -> i64 {
     if src.len == 0 { return 0; }
-    if g_pg_arena_used + src.len > PG_ARENA_CAP {
+    if g_pg_arena_used + src.len > g_pg_arena.len {
         pg_pool_compact_force_locked();
-        if g_pg_arena_used + src.len > PG_ARENA_CAP { return -1; }
+        if g_pg_arena_used + src.len > g_pg_arena.len { return -1; }
     }
     let off = g_pg_arena_used;
     for i in src.len {
