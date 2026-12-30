@@ -1,1 +1,4 @@
 dylibs_linux = ["sqlite3=libsqlite3.so.0"];
+// Always bind the bundled Windows SQLite ABI beside the executable. A path-bearing
+// spelling avoids a stale sqlite3.dll from the working directory or user cache.
+dylibs_windows = ["sqlite3=./sqlite3.dll"];
